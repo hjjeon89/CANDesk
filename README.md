@@ -2,6 +2,8 @@
 
 현재 릴리스 버전: **1.1.0**. 빌드 버전은 `Directory.Build.props`의 `Version`에서 관리합니다.
 
+**[CANDesk V1.1.0 다운로드 (Windows x64)](https://github.com/hjjeon89/CANDesk/releases/download/CANDeskV1.1.0/CANDesk-Setup-V1.1.0.exe)**
+
 ### 변경 이력 (Fixes & Changes)
 
 #### 1.1.0 (2026-10-29) — CAN 장치 선택
@@ -17,6 +19,33 @@
 - **Fix — 시그널 값 적용 시점:** TX 시그널 값은 입력 후 **Enter**를 눌렀을 때 페이로드와 실행 중인 주기·트리거 송신에 반영됩니다. 입력 중이거나 포커스를 옮길 때는 적용되지 않으며, 숫자로 해석할 수 없는 입력은 기존 페이로드를 유지합니다.
 - **Change — TX 메시지 삭제:** 각 TX 메시지에 **Delete** 버튼을 추가했습니다. 삭제 시 해당 메시지의 주기·트리거 송신을 모두 중지하고 목록에서 제거합니다.
 - **Change — 시그널 범위 표시:** 값 입력란 오른쪽에 메시지 DB에 정의된 **Min / Max**를 표시합니다. 정의되지 않은 한계값은 `—`로 표시합니다.
+
+### Build the standalone installer (Windows x64)
+
+Run this command from the repository root:
+
+```powershell
+.\installer\build-installer.cmd --no-pause
+```
+
+The result is `build\Installer\CANDesk-Setup-V<version>.exe`. The setup bundles
+the app, .NET, and WPF for offline installation. Install CAN hardware vendor drivers
+separately.
+
+Double-click the setup to select Install, Modify (update or repair), or Uninstall.
+The same actions are available as `install`, `modify`, and `uninstall` command-line
+arguments. Add `--what-if` to preview a selected action.
+
+Setup uses `%LOCALAPPDATA%\Programs\CANDesk\app`, adds a CANDesk shortcut to the
+CANDesk Start menu folder, and registers CANDesk in Windows Installed apps.
+User settings stay in `%APPDATA%\CANDesk`. Keep personal files outside the setup
+directory. Setup asks you to move any extra files before updating or uninstalling.
+
+After building the setup, run the package smoke check:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tests\Installer.Tests.ps1
+```
 
 ### Build files with PowerShell (Windows x64)
 
@@ -86,7 +115,7 @@ Common causes on a PC without development tools:
 
 Visual Studio is not required. Both commands build from source and need Internet
 access on their first run. To avoid SDK installation and build downloads on another
-PC, distribute the complete prebuilt `build\Release` folder instead.
+PC, distribute the standalone installer or the complete prebuilt `build\Release` folder.
 
 The installer smoke check runs without building the app or changing the Start menu:
 
