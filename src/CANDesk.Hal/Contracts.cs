@@ -206,6 +206,11 @@ public interface ICanDevice : IAsyncDisposable
     ValueTask SendAsync(CanFrame frame, CancellationToken cancellationToken = default);
     IAsyncEnumerable<CanFrame> ReadFramesAsync(CancellationToken cancellationToken = default);
     Task ResetBusAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Aborts and clears any frames still queued in the hardware/driver TX buffer (for
+    /// example, an un-ACKed frame being auto-retransmitted by the CAN controller after software
+    /// cyclic scheduling has been stopped). Default no-op for drivers without a separate TX flush.</summary>
+    Task FlushTransmitQueueAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 }
 
 public interface ICanDeviceFactory

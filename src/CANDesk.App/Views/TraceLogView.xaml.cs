@@ -41,7 +41,7 @@ public partial class TraceLogView : UserControl
     // coalesces bursts of Add notifications within one dispatch cycle into a single scroll.
     private void OnFramesViewChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        if (e.Action != NotifyCollectionChangedAction.Add)
+        if (e.Action is not (NotifyCollectionChangedAction.Add or NotifyCollectionChangedAction.Reset))
         {
             return;
         }

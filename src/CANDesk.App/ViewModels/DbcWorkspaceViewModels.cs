@@ -3,8 +3,6 @@ using System.ComponentModel;
 using System.IO;
 using System.Windows.Data;
 using CANDesk.Core.MessageDb;
-using CANDesk.Core.Scheduling;
-using CANDesk.Hal;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 
@@ -12,7 +10,9 @@ namespace CANDesk.App.ViewModels;
 
 public sealed partial class DbcSignalTreeViewModel : ObservableObject
 {
-    public ObservableCollection<MessageTreeItem> Messages { get; } = [];
+    private readonly DbcSignalTreeSelection _selection = new();
+
+    public BulkObservableCollection<MessageTreeItem> Messages { get; } = [];
 
     [ObservableProperty]
     private string _searchText = string.Empty;
@@ -24,8 +24,16 @@ public sealed partial class DbcSignalTreeViewModel : ObservableObject
     /// messages, far more than a flat scroll is comfortable to hunt through.</summary>
     public ICollectionView MessagesView { get; }
 
-    /// <summary>Raised when the user asks to create a Transmit job from a message (e.g. via "+ TX").</summary>
+    /// <summary>Raised when the user asks to create a Transmit job from a single message (via "+ TX").</summary>
     public event Action<DbcMessage>? SendToTransmitRequested;
+
+    /// <summary>Raised when the user asks to batch-register all currently selected messages as Transmit jobs.</summary>
+    public event Action<IReadOnlyList<DbcMessage>>? SendSelectedToTransmitRequested;
+
+    public int SelectedCount => Messages.Count(message => message.IsMultiSelected && message.Source is not null);
+    public bool HasSelection => SelectedCount > 0;
+    public string SendSelectedButtonText => SelectedCount > 0 ? $"+ TX Selected ({SelectedCount})" : "+ TX Selected";
+    public string SendSelectedMenuHeader => SelectedCount > 0 ? $"+ Add Selected to TX ({SelectedCount})" : "+ Add Selected to TX";
 
     public DbcSignalTreeViewModel()
     {
@@ -33,20 +41,52 @@ public sealed partial class DbcSignalTreeViewModel : ObservableObject
         MessagesView.Filter = Matches;
     }
 
-    public void Load(IMessageDatabase database)
+    public static IReadOnlyList<MessageTreeItem> BuildTreeItems(IMessageDatabase database)
     {
         ArgumentNullException.ThrowIfNull(database);
-        Messages.Clear();
-        foreach (var message in database.Messages.OrderBy(message => message.CanId))
-        {
-            var signals = message.Signals
-                .Select(signal => new SignalTreeItem(signal.Name, signal.Unit ?? string.Empty))
-                .ToArray();
-            Messages.Add(new MessageTreeItem($"0x{message.CanId:X3}", message.Name, $"DLC: {message.Dlc}", signals, message));
-        }
+        return database.Messages
+            .OrderBy(message => message.CanId)
+            .Select(message =>
+            {
+                var signals = message.Signals
+                    .Select(signal => new SignalTreeItem(signal.Name, signal.Unit ?? string.Empty))
+                    .ToArray();
+                return new MessageTreeItem($"0x{message.CanId:X3}", message.Name, $"DLC: {message.Dlc}", signals, message);
+            })
+            .ToArray();
     }
 
-    partial void OnSearchTextChanged(string value) => MessagesView.Refresh();
+    public void Load(IMessageDatabase database) => LoadPrebuilt(BuildTreeItems(database));
+
+    public void LoadPrebuilt(IReadOnlyList<MessageTreeItem> items)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        _selection.Reset();
+        Messages.ReplaceAll(items);
+        NotifySelectionChanged();
+    }
+
+    partial void OnSearchTextChanged(string value)
+    {
+        MessagesView.Refresh();
+        SelectAllVisibleCommand.NotifyCanExecuteChanged();
+    }
+
+    public void SelectMessage(MessageTreeItem item, bool ctrlPressed, bool shiftPressed)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        _selection.Select(Messages, GetVisibleMessages(), item, ctrlPressed, shiftPressed);
+        NotifySelectionChanged();
+    }
+
+    public void PrepareContextMenuSelection(MessageTreeItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        _selection.SelectForContextMenu(Messages, GetVisibleMessages(), item);
+        NotifySelectionChanged();
+    }
+
+    private IReadOnlyList<MessageTreeItem> GetVisibleMessages() => MessagesView.Cast<MessageTreeItem>().ToArray();
 
     private bool Matches(object item)
     {
@@ -74,6 +114,47 @@ public sealed partial class DbcSignalTreeViewModel : ObservableObject
     }
 
     private static bool CanSendToTransmit(MessageTreeItem? item) => item?.Source is not null;
+
+    [RelayCommand(CanExecute = nameof(HasSelection))]
+    private void SendSelectedToTransmit()
+    {
+        var selected = Messages
+            .Where(message => message.IsMultiSelected && message.Source is not null)
+            .Select(message => message.Source!)
+            .ToArray();
+        if (selected.Length == 0) return;
+
+        SendSelectedToTransmitRequested?.Invoke(selected);
+        _selection.Clear(Messages);
+        NotifySelectionChanged();
+    }
+
+    [RelayCommand(CanExecute = nameof(CanSelectAllVisible))]
+    private void SelectAllVisible()
+    {
+        _selection.SelectAllVisible(Messages, GetVisibleMessages());
+        NotifySelectionChanged();
+    }
+
+    private bool CanSelectAllVisible() => MessagesView.Cast<object>().Any();
+
+    [RelayCommand(CanExecute = nameof(HasSelection))]
+    private void ClearSelection()
+    {
+        _selection.Clear(Messages);
+        NotifySelectionChanged();
+    }
+
+    private void NotifySelectionChanged()
+    {
+        OnPropertyChanged(nameof(SelectedCount));
+        OnPropertyChanged(nameof(HasSelection));
+        OnPropertyChanged(nameof(SendSelectedButtonText));
+        OnPropertyChanged(nameof(SendSelectedMenuHeader));
+        SendSelectedToTransmitCommand.NotifyCanExecuteChanged();
+        SelectAllVisibleCommand.NotifyCanExecuteChanged();
+        ClearSelectionCommand.NotifyCanExecuteChanged();
+    }
 }
 
 public sealed partial class MessageDbEditorViewModel : ObservableObject
@@ -81,7 +162,15 @@ public sealed partial class MessageDbEditorViewModel : ObservableObject
     private EditableMessageDatabase _database = new(new MessageDatabase([]));
     private bool _isSyncingAssignments;
 
-    public ObservableCollection<EditableMessageRow> Messages { get; } = [];
+    public BusyOperationTracker Busy { get; private set; } = new();
+
+    public void AttachBusyTracker(BusyOperationTracker tracker)
+    {
+        Busy = tracker ?? throw new ArgumentNullException(nameof(tracker));
+        OnPropertyChanged(nameof(Busy));
+    }
+
+    public BulkObservableCollection<EditableMessageRow> Messages { get; } = [];
 
     [ObservableProperty]
     private EditableMessageRow? _selectedMessage;
@@ -128,10 +217,19 @@ public sealed partial class MessageDbEditorViewModel : ObservableObject
         };
         if (dialog.ShowDialog() != true) return;
 
+        var filePath = dialog.FileName;
+        var nodes = _database.Nodes.ToArray();
+        var snapshot = _database.Snapshot;
+        var assignments = snapshot.Messages.ToDictionary(m => m.CanId, m => _database.GetNodeAssignment(m.CanId));
+
+        using var _ = Busy.Begin("Saving Message Database...", Path.GetFileName(filePath));
         try
         {
-            await using var stream = File.Create(dialog.FileName);
-            await new CandeskXmlWriter().WriteAsync(_database.Nodes, _database.Snapshot, _database.GetNodeAssignment, stream);
+            await Task.Run(async () =>
+            {
+                await using var stream = File.Create(filePath);
+                await new CandeskXmlWriter().WriteAsync(nodes, snapshot, id => assignments[id], stream).ConfigureAwait(false);
+            });
             SaveError = string.Empty;
         }
         catch (Exception exception)
@@ -151,10 +249,19 @@ public sealed partial class MessageDbEditorViewModel : ObservableObject
         };
         if (dialog.ShowDialog() != true) return;
 
+        var filePath = dialog.FileName;
+        var nodes = _database.Nodes.ToArray();
+        var snapshot = _database.Snapshot;
+        var assignments = snapshot.Messages.ToDictionary(m => m.CanId, m => _database.GetNodeAssignment(m.CanId));
+
+        using var _ = Busy.Begin("Exporting DBC Database...", Path.GetFileName(filePath));
         try
         {
-            await using var stream = File.Create(dialog.FileName);
-            await new DbcWriter().WriteAsync(_database.Nodes, _database.Snapshot, _database.GetNodeAssignment, stream);
+            await Task.Run(async () =>
+            {
+                await using var stream = File.Create(filePath);
+                await new DbcWriter().WriteAsync(nodes, snapshot, id => assignments[id], stream).ConfigureAwait(false);
+            });
             SaveError = string.Empty;
         }
         catch (Exception exception)
@@ -173,13 +280,19 @@ public sealed partial class MessageDbEditorViewModel : ObservableObject
         };
         if (dialog.ShowDialog() != true) return;
 
+        var filePath = dialog.FileName;
+        using var _ = Busy.Begin("Loading Message Database...", Path.GetFileName(filePath));
         try
         {
-            await using var stream = File.OpenRead(dialog.FileName);
-            var document = Path.GetExtension(dialog.FileName).Equals(".bevcan", StringComparison.OrdinalIgnoreCase)
-                ? await new BevCanParser().ParseDocumentAsync(stream)
-                : await new CandeskXmlParser().ParseDocumentAsync(stream);
-            _database = new EditableMessageDatabase(document.Database, document.Nodes, document.Assignments);
+            var (document, editable) = await Task.Run(async () =>
+            {
+                await using var stream = File.OpenRead(filePath);
+                var parsed = Path.GetExtension(filePath).Equals(".bevcan", StringComparison.OrdinalIgnoreCase)
+                    ? await new BevCanParser().ParseDocumentAsync(stream).ConfigureAwait(false)
+                    : await new CandeskXmlParser().ParseDocumentAsync(stream).ConfigureAwait(false);
+                return (parsed, new EditableMessageDatabase(parsed.Database, parsed.Nodes, parsed.Assignments));
+            });
+            _database = editable;
             DatabaseLoaded?.Invoke(document.Database);
             SyncFromDatabase();
             SaveError = string.Empty;
@@ -364,11 +477,11 @@ public sealed partial class MessageDbEditorViewModel : ObservableObject
             : null;
         selectedNodeName ??= SelectedNode?.Name;
 
-        Messages.Clear();
-        foreach (var message in _database.Snapshot.Messages.OrderBy(message => message.CanId))
-        {
-            Messages.Add(new EditableMessageRow($"0x{message.CanId:X3}", message.Name, message.Dlc));
-        }
+        var rows = _database.Snapshot.Messages
+            .OrderBy(message => message.CanId)
+            .Select(message => new EditableMessageRow($"0x{message.CanId:X3}", message.Name, message.Dlc))
+            .ToArray();
+        Messages.ReplaceAll(rows);
 
         foreach (var node in Nodes)
         {
@@ -398,348 +511,6 @@ public sealed partial class MessageDbEditorViewModel : ObservableObject
         OnPropertyChanged(nameof(CanRedo));
         UndoCommand.NotifyCanExecuteChanged();
         RedoCommand.NotifyCanExecuteChanged();
-    }
-}
-
-public sealed partial class TransmitPanelViewModel : ObservableObject
-{
-    private Func<CanFrame, Task>? _sendFrameAsync;
-    private ITxScheduler? _scheduler;
-    private readonly Dictionary<TxJobRow, Guid> _cyclicJobIds = [];
-    private readonly Dictionary<TxJobRow, Guid> _triggeredJobIds = [];
-    private Func<IReadOnlyList<string>>? _nodeNamesProvider;
-    private Func<string, IReadOnlyList<DbcMessage>>? _nodeMessagesProvider;
-    public ObservableCollection<TxJobRow> Jobs { get; } = [];
-
-    public ObservableCollection<string> EmulatedNodes { get; } = [];
-
-    [ObservableProperty]
-    private string? _selectedEmulatedNode;
-
-    public TransmitPanelViewModel()
-    {
-        foreach (var job in Jobs)
-        {
-            job.PropertyChanged += OnJobPropertyChanged;
-        }
-
-        Jobs.CollectionChanged += (_, e) =>
-        {
-            if (e.OldItems is not null)
-            {
-                foreach (TxJobRow job in e.OldItems) job.PropertyChanged -= OnJobPropertyChanged;
-            }
-
-            if (e.NewItems is not null)
-            {
-                foreach (TxJobRow job in e.NewItems) job.PropertyChanged += OnJobPropertyChanged;
-            }
-        };
-    }
-
-    /// <summary>Pushes a Raw-Hex or signal-value edit into the running cyclic job so it actually
-    /// changes what's on the bus, instead of only updating the grid. <see cref="TxJobRow.Payload"/>
-    /// is the single point both edit paths (typing hex directly, or <see cref="TxSignalEditRow"/>
-    /// re-encoding a physical value) funnel through, so one subscription covers both.</summary>
-    private void OnJobPropertyChanged(object? sender, PropertyChangedEventArgs e)
-    {
-        if (e.PropertyName != nameof(TxJobRow.Payload) || sender is not TxJobRow job)
-        {
-            return;
-        }
-
-        if (!_cyclicJobIds.ContainsKey(job) && !_triggeredJobIds.ContainsKey(job))
-        {
-            return;
-        }
-
-        byte[] bytes;
-        try
-        {
-            bytes = Convert.FromHexString(job.Payload.Replace(" ", string.Empty, StringComparison.Ordinal));
-        }
-        catch (FormatException)
-        {
-            return; // mid-edit invalid hex (odd digit count, stray character); next valid edit pushes through
-        }
-
-        try
-        {
-            if (_cyclicJobIds.TryGetValue(job, out var cyclicJobId))
-            {
-                _scheduler?.UpdatePayload(cyclicJobId, bytes);
-            }
-
-            if (_triggeredJobIds.TryGetValue(job, out var triggeredJobId))
-            {
-                _scheduler?.UpdatePayload(triggeredJobId, bytes);
-            }
-        }
-        catch (KeyNotFoundException)
-        {
-            // The job was cancelled concurrently (e.g. Stop clicked right as this fired); nothing to update.
-        }
-    }
-
-    [RelayCommand]
-    private void AddJob() => Jobs.Add(new("0x000", "New TX Job", "0", "8", "00 00 00 00 00 00 00 00", false, false, false));
-
-    [RelayCommand]
-    private void RemoveJob(TxJobRow? job)
-    {
-        if (job is null) return;
-
-        if (_cyclicJobIds.Remove(job, out var cyclicJobId)) _scheduler?.Cancel(cyclicJobId);
-        if (_triggeredJobIds.Remove(job, out var triggeredJobId)) _scheduler?.Cancel(triggeredJobId);
-        job.IsEnabled = false;
-        job.IsTriggered = false;
-        Jobs.Remove(job);
-    }
-
-    public void SetNodeEmulationProviders(
-        Func<IReadOnlyList<string>> nodeNamesProvider,
-        Func<string, IReadOnlyList<DbcMessage>> nodeMessagesProvider)
-    {
-        _nodeNamesProvider = nodeNamesProvider;
-        _nodeMessagesProvider = nodeMessagesProvider;
-        RefreshEmulatedNodes();
-    }
-
-    public void RefreshEmulatedNodes()
-    {
-        var previousSelection = SelectedEmulatedNode;
-        EmulatedNodes.Clear();
-        if (_nodeNamesProvider is not null)
-        {
-            foreach (var name in _nodeNamesProvider())
-            {
-                EmulatedNodes.Add(name);
-            }
-        }
-        SelectedEmulatedNode = previousSelection is not null && EmulatedNodes.Contains(previousSelection)
-            ? previousSelection
-            : EmulatedNodes.FirstOrDefault();
-        AddEmulatedNodeJobsCommand.NotifyCanExecuteChanged();
-    }
-
-    [RelayCommand(CanExecute = nameof(CanAddEmulatedNodeJobs))]
-    private void AddEmulatedNodeJobs()
-    {
-        if (SelectedEmulatedNode is null || _nodeMessagesProvider is null)
-        {
-            return;
-        }
-
-        foreach (var message in _nodeMessagesProvider(SelectedEmulatedNode))
-        {
-            AddJobFromMessage(message);
-        }
-    }
-
-    private bool CanAddEmulatedNodeJobs() => SelectedEmulatedNode is not null && _nodeMessagesProvider is not null;
-
-    partial void OnSelectedEmulatedNodeChanged(string? value) => AddEmulatedNodeJobsCommand.NotifyCanExecuteChanged();
-
-    /// <summary>Creates a TX job from a DBC message with one editable field per signal, so
-    /// payload bytes can be set by physical value instead of typing raw hex.</summary>
-    public TxJobRow AddJobFromMessage(DbcMessage message)
-    {
-        var zeroPayload = string.Join(' ', Enumerable.Repeat("00", message.Dlc));
-        var job = new TxJobRow($"0x{message.CanId:X3}", message.Name, message.PeriodMs.ToString(), message.Dlc.ToString(), zeroPayload, false, false, false, message.IsExtended)
-        {
-            Message = message
-        };
-        foreach (var signal in message.Signals)
-        {
-            job.Signals.Add(new TxSignalEditRow(job, signal, signal.Offset));
-        }
-        Jobs.Add(job);
-        return job;
-    }
-
-    [ObservableProperty]
-    private string _lastSendError = string.Empty;
-
-    public void SetSendHandler(Func<CanFrame, Task>? sendFrameAsync) => _sendFrameAsync = sendFrameAsync;
-
-    [ObservableProperty] private bool _useCanFd;
-
-    public void SetScheduler(ITxScheduler? scheduler, bool useCanFd = false)
-    {
-        foreach (var jobId in _cyclicJobIds.Values)
-        {
-            _scheduler?.Cancel(jobId);
-        }
-        foreach (var jobId in _triggeredJobIds.Values)
-        {
-            _scheduler?.Cancel(jobId);
-        }
-        _cyclicJobIds.Clear();
-        _triggeredJobIds.Clear();
-        _scheduler = scheduler;
-        UseCanFd = useCanFd;
-    }
-
-    [RelayCommand]
-    private async Task SendNowAsync(TxJobRow? job)
-    {
-        if (job is null)
-        {
-            return;
-        }
-
-        if (_sendFrameAsync is null)
-        {
-            LastSendError = "Connect a CAN device before sending.";
-            return;
-        }
-
-        try
-        {
-            await _sendFrameAsync(CreateFrame(job));
-            LastSendError = string.Empty;
-        }
-        catch (Exception exception)
-        {
-            LastSendError = exception.Message;
-        }
-    }
-
-    [RelayCommand]
-    private void ToggleCyclic(TxJobRow? job)
-    {
-        if (job is null) return;
-        if (_cyclicJobIds.Remove(job, out var jobId))
-        {
-            _scheduler?.Cancel(jobId);
-            job.IsEnabled = false;
-            LastSendError = string.Empty;
-            return;
-        }
-        if (_scheduler is null)
-        {
-            LastSendError = "Connect a CAN device before scheduling cyclic transmission.";
-            return;
-        }
-        try
-        {
-            var periodText = job.Period.Replace("ms", string.Empty, StringComparison.OrdinalIgnoreCase).Trim();
-            if (!double.TryParse(periodText, out var milliseconds) || milliseconds <= 0)
-                throw new InvalidOperationException("A cyclic TX job requires a positive period in milliseconds.");
-            var modifier = E2EProfile1.CreateModifier(job.AutoCounter, job.E2eCrc);
-            _cyclicJobIds.Add(job, _scheduler.ScheduleCyclic(CreateFrame(job), TimeSpan.FromMilliseconds(milliseconds), modifier));
-            job.IsEnabled = true;
-            LastSendError = string.Empty;
-        }
-        catch (Exception exception)
-        {
-            LastSendError = exception.Message;
-        }
-    }
-
-    [RelayCommand]
-    private void ToggleTriggered(TxJobRow? job)
-    {
-        if (job is null) return;
-        if (_triggeredJobIds.Remove(job, out var jobId))
-        {
-            _scheduler?.Cancel(jobId);
-            job.IsTriggered = false;
-            LastSendError = string.Empty;
-            return;
-        }
-        if (_scheduler is null)
-        {
-            LastSendError = "Connect a CAN device before scheduling triggered transmission.";
-            return;
-        }
-        try
-        {
-            var triggerId = ParseCanId(job.TriggerId);
-            var triggerMask = ParseCanId(job.TriggerMask);
-            var pattern = ParsePayload(job.TriggerPayloadPattern);
-            var delay = ParseDelay(job.ResponseDelayMs);
-            var repeatCount = ParseRepeatCount(job.RepeatCountText);
-            var modifier = E2EProfile1.CreateModifier(job.AutoCounter, job.E2eCrc);
-            var rule = new TriggeredTxRule(triggerId, triggerMask, pattern, CreateFrame(job), delay, repeatCount);
-            _triggeredJobIds.Add(job, _scheduler.ScheduleTriggered(rule.ResponseFrame, rule, rule.ResponseDelay, rule.RepeatCount, modifier));
-            job.IsTriggered = true;
-            LastSendError = string.Empty;
-        }
-        catch (Exception exception)
-        {
-            LastSendError = exception.Message;
-        }
-    }
-
-    private const uint StandardIdMax = 0x7FF;
-    private const uint ExtendedIdMax = 0x1FFF_FFFF;
-
-    private CanFrame CreateFrame(TxJobRow job)
-    {
-        var id = ParseCanId(job.Id);
-        if (id > ExtendedIdMax)
-        {
-            throw new InvalidOperationException($"CAN ID 0x{id:X} exceeds the 29-bit extended ID range (max 0x{ExtendedIdMax:X}).");
-        }
-
-        // A standard (11-bit) frame can't carry an ID above 0x7FF, so an ID that large only ever
-        // makes sense as extended — auto-promote rather than silently sending it as (invalid)
-        // standard, and reflect the correction back into the "Ext" checkbox so the UI doesn't show
-        // a stale unchecked state for a frame that actually went out extended.
-        if (id > StandardIdMax && !job.IsExtended)
-        {
-            job.IsExtended = true;
-        }
-
-        var flags = job.IsExtended ? CanFrameFlags.Extended : CanFrameFlags.None;
-        if (UseCanFd && job.IsFd)
-        {
-            flags |= CanFrameFlags.Fd;
-            if (job.BitRateSwitch) flags |= CanFrameFlags.BitRateSwitch;
-        }
-        var payload = ParsePayload(job.Payload);
-        if (!flags.HasFlag(CanFrameFlags.Fd) && payload.Length > 8)
-            throw new InvalidOperationException("Payloads longer than 8 bytes require FD on a CAN FD connection.");
-        return CanFrame.Create(id, payload, flags);
-    }
-
-    private static uint ParseCanId(string text)
-    {
-        var trimmed = text.Trim();
-        var idText = trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? trimmed[2..] : trimmed;
-        return Convert.ToUInt32(idText, 16);
-    }
-
-    private static byte[] ParsePayload(string text)
-    {
-        var payloadText = text.Replace(" ", string.Empty, StringComparison.Ordinal);
-        return string.IsNullOrWhiteSpace(payloadText) ? [] : Convert.FromHexString(payloadText);
-    }
-
-    private static TimeSpan ParseDelay(string text)
-    {
-        if (!double.TryParse(text.Replace("ms", string.Empty, StringComparison.OrdinalIgnoreCase).Trim(), out var milliseconds) || milliseconds < 0)
-        {
-            throw new InvalidOperationException("Response delay must be zero or a positive millisecond value.");
-        }
-
-        return TimeSpan.FromMilliseconds(milliseconds);
-    }
-
-    private static int? ParseRepeatCount(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return null;
-        }
-
-        if (!int.TryParse(text.Trim(), out var repeatCount) || repeatCount <= 0)
-        {
-            throw new InvalidOperationException("Repeat count must be blank or a positive integer.");
-        }
-
-        return repeatCount;
     }
 }
 

@@ -69,6 +69,8 @@ public sealed partial class SignalMonitorViewModel : ObservableObject
         }
     }
 
+    public void ProcessTransmittedFrames(IReadOnlyList<CanFrame> frames) => ProcessFrames(frames);
+
     private void Apply(in CanFrame frame, HashSet<SignalMonitorRow> touchedRows)
     {
         if (_decoder is null || _database is null || !_database.TryGetMessage(frame.Id, out var message))

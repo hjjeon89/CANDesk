@@ -42,7 +42,12 @@ public partial class App : Application
     {
         try
         {
-            ShutdownAsync().GetAwaiter().GetResult();
+            // Run off the UI SynchronizationContext with a bounded timeout so a blocked hardware
+            // driver or heavy traffic cannot prevent the application process from exiting.
+            Task.Run(ShutdownAsync).Wait(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
         }
         finally
         {

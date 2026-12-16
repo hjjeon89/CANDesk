@@ -203,6 +203,196 @@ public sealed class TxSchedulerTests
         Assert.Equal(frame.Id, observed.Id);
     }
 
+    [Fact]
+    public async Task ScheduleCyclic_SerializesConcurrentDeviceSendsAndPreservesFrameIds()
+    {
+        var device = new ConcurrencyCheckingCanDevice(sendDelayMs: 1);
+        await using var scheduler = new TxScheduler(device);
+        const int jobCount = 12;
+        var ids = Enumerable.Range(0, jobCount).Select(i => (uint)(0x100 + i)).ToArray();
+        var jobIds = new List<Guid>(jobCount);
+
+        foreach (var id in ids)
+        {
+            jobIds.Add(scheduler.ScheduleCyclic(CanFrame.Create(id, [(byte)(id & 0xFF)]), TimeSpan.FromMilliseconds(25)));
+        }
+
+        await Task.Delay(140);
+        foreach (var jobId in jobIds)
+        {
+            scheduler.Cancel(jobId);
+        }
+
+        Assert.Equal(1, device.MaxConcurrentSends);
+        var sentById = device.SnapshotSentFrames().GroupBy(frame => frame.Id).ToDictionary(g => g.Key, g => g.ToList());
+        foreach (var id in ids)
+        {
+            Assert.True(sentById.TryGetValue(id, out var frames) && frames.Count >= 2, $"Expected multiple sends for 0x{id:X3}.");
+            foreach (var frame in frames)
+            {
+                Assert.Equal((byte)(id & 0xFF), frame.PayloadSpan[0]);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SendOnceAsync_RaisesFrameSendingBeforeDeviceSendAndFrameSentAfter()
+    {
+        var events = new List<string>();
+        var device = new CallbackCanDevice(_ => events.Add("device.SendAsync"));
+        await using var scheduler = new TxScheduler(device);
+        scheduler.FrameSending += (_, _) => events.Add("FrameSending");
+        scheduler.FrameSent += (_, _) => events.Add("FrameSent");
+
+        await scheduler.SendOnceAsync(CanFrame.Create(0x210, [0x01]));
+
+        Assert.Equal(["FrameSending", "device.SendAsync", "FrameSent"], events);
+    }
+
+    [Fact]
+    public async Task ScheduleCyclic_WithInitialDelay_StaggersFirstSend()
+    {
+        var device = new RecordingCanDevice();
+        await using var scheduler = new TxScheduler(device);
+        var firstSend = new TaskCompletionSource<DateTime>(TaskCreationOptions.RunContinuationsAsynchronously);
+        scheduler.FrameSent += (_, frame) => firstSend.TrySetResult(frame.SystemTime);
+
+        var started = DateTime.UtcNow;
+        var jobId = scheduler.ScheduleCyclic(
+            CanFrame.Create(0x310, [0x00]),
+            period: TimeSpan.FromMilliseconds(20),
+            initialDelay: TimeSpan.FromMilliseconds(40));
+
+        var sentAt = await firstSend.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        scheduler.Cancel(jobId);
+
+        Assert.True(sentAt - started >= TimeSpan.FromMilliseconds(45),
+            $"Expected initial delay + period before first send, got {(sentAt - started).TotalMilliseconds:F1}ms.");
+    }
+
+    [Fact]
+    public async Task CancelAllCyclic_StopsAllCyclicJobsAndFlushesHardwareTxQueue()
+    {
+        var flushed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var device = new FlushTrackingCanDevice(() => flushed.TrySetResult());
+        await using var scheduler = new TxScheduler(device);
+
+        var cyclicCount = 0;
+        var triggeredCount = 0;
+        scheduler.FrameSent += (_, frame) =>
+        {
+            if (frame.Id == 0x7E8) Interlocked.Increment(ref triggeredCount);
+            else Interlocked.Increment(ref cyclicCount);
+        };
+
+        scheduler.ScheduleCyclic(CanFrame.Create(0x100, [0x01]), TimeSpan.FromMilliseconds(5));
+        scheduler.ScheduleCyclic(CanFrame.Create(0x101, [0x02]), TimeSpan.FromMilliseconds(5));
+        scheduler.ScheduleTriggered(CanFrame.Create(0x7E8, [0x50]), new AlwaysTrigger());
+
+        await Task.Delay(35);
+        scheduler.CancelAllCyclic();
+        await flushed.Task.WaitAsync(TimeSpan.FromSeconds(1));
+
+        var countAfterStop = Volatile.Read(ref cyclicCount);
+        await Task.Delay(40);
+        Assert.Equal(countAfterStop, Volatile.Read(ref cyclicCount));
+
+        // Triggered job must remain active even after CancelAllCyclic.
+        scheduler.NotifyReceived(CanFrame.Create(0x7E0, [0x01]));
+        await Task.Delay(30);
+        Assert.True(Volatile.Read(ref triggeredCount) >= 1);
+    }
+
+    private sealed class FlushTrackingCanDevice(Action onFlush) : ICanDevice
+    {
+        public string ChannelName => "FlushTest";
+        public CanDeviceStatus Status => CanDeviceStatus.Open;
+        public event EventHandler<CanErrorEventArgs>? ErrorOccurred { add { } remove { } }
+        public event EventHandler<CanDeviceStatusChangedEventArgs>? StatusChanged { add { } remove { } }
+        public Task OpenAsync(CanBusConfig config, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task CloseAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask SendAsync(CanFrame frame, CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+        public Task FlushTransmitQueueAsync(CancellationToken cancellationToken = default)
+        {
+            onFlush();
+            return Task.CompletedTask;
+        }
+        public async IAsyncEnumerable<CanFrame> ReadFramesAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await Task.CompletedTask;
+            yield break;
+        }
+        public Task ResetBusAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class ConcurrencyCheckingCanDevice(int sendDelayMs) : ICanDevice
+    {
+        private int _inFlight;
+        private int _maxInFlight;
+        private readonly List<CanFrame> _sent = [];
+
+        public int MaxConcurrentSends => Volatile.Read(ref _maxInFlight);
+        public CanFrame[] SnapshotSentFrames() { lock (_sent) return [.. _sent]; }
+        public string ChannelName => "ConcurrencyTest";
+        public CanDeviceStatus Status => CanDeviceStatus.Open;
+        public event EventHandler<CanErrorEventArgs>? ErrorOccurred { add { } remove { } }
+        public event EventHandler<CanDeviceStatusChangedEventArgs>? StatusChanged { add { } remove { } }
+        public Task OpenAsync(CanBusConfig config, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task CloseAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public async ValueTask SendAsync(CanFrame frame, CancellationToken cancellationToken = default)
+        {
+            var current = Interlocked.Increment(ref _inFlight);
+            UpdateMax(current);
+            try
+            {
+                await Task.Delay(sendDelayMs, cancellationToken).ConfigureAwait(false);
+                lock (_sent) _sent.Add(frame);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlight);
+            }
+        }
+        private void UpdateMax(int value)
+        {
+            int observed;
+            while (value > (observed = Volatile.Read(ref _maxInFlight)))
+            {
+                if (Interlocked.CompareExchange(ref _maxInFlight, value, observed) == observed) break;
+            }
+        }
+        public async IAsyncEnumerable<CanFrame> ReadFramesAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await Task.CompletedTask;
+            yield break;
+        }
+        public Task ResetBusAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class CallbackCanDevice(Action<CanFrame> onSend) : ICanDevice
+    {
+        public string ChannelName => "CallbackTest";
+        public CanDeviceStatus Status => CanDeviceStatus.Open;
+        public event EventHandler<CanErrorEventArgs>? ErrorOccurred { add { } remove { } }
+        public event EventHandler<CanDeviceStatusChangedEventArgs>? StatusChanged { add { } remove { } }
+        public Task OpenAsync(CanBusConfig config, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task CloseAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask SendAsync(CanFrame frame, CancellationToken cancellationToken = default)
+        {
+            onSend(frame);
+            return ValueTask.CompletedTask;
+        }
+        public async IAsyncEnumerable<CanFrame> ReadFramesAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await Task.CompletedTask;
+            yield break;
+        }
+        public Task ResetBusAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     private sealed class AlwaysTrigger : ITriggerCondition
     {
         public bool IsSatisfied(in CanFrame receivedFrame) => true;

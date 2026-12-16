@@ -23,6 +23,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly DeviceConnectionService _connection;
     private readonly ThemeService _themeService;
     private readonly DispatcherTimer _rateTimer;
+    private readonly DispatcherTimer _uiFlushTimer;
+    private const int MaxPendingUiFrames = 16_384;
+    private readonly object _uiQueueGate = new();
+    private readonly Queue<CanFrame> _pendingRxFrames = new();
+    private readonly Queue<CanFrame> _pendingTxFrames = new();
+    private bool _clearBusErrorPending;
     private RxDispatcher _dispatcher;
     private ITxScheduler? _txScheduler;
     private long _rxFrameCount;
@@ -32,11 +38,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     // Some vendor drivers/hardware modes echo a transmitted frame back through the same RX path
     // used for genuine bus traffic (PCAN "receive own messages" style behavior; on Vector this can
     // slip through if the driver delivers the TX echo as a plain RECEIVE_MSG event rather than a
-    // distinctly-tagged one). Content-matching a frame against what TxScheduler.FrameSent just
-    // reported — rather than trusting a vendor-specific "this is an echo" flag — catches the echo
-    // regardless of which vendor/mode produced it, so it isn't double-counted as RX and doesn't
-    // flip a just-sent message's Direction back to "RX" in Monitor/Trace/Signal Monitor.
-    private readonly ConcurrentDictionary<CanFrame, DateTime> _recentlyTransmitted = new();
+    // distinctly-tagged one). Counting frames armed on TxScheduler.FrameSending — BEFORE SendAsync
+    // hands them to the hardware — prevents the race where an echo arrives before FrameSent runs,
+    // and handles back-to-back identical frames without overwriting a single dictionary entry.
+    private readonly object _echoGate = new();
+    private readonly Dictionary<CanFrame, (int Count, DateTime LastSentUtc)> _recentlyTransmitted = new();
     private static readonly TimeSpan EchoSuppressionWindow = TimeSpan.FromMilliseconds(250);
     /// <summary>True while <see cref="LastDeviceError"/> holds a CAN bus TX/RX error (device
     /// <c>ErrorOccurred</c> or TX scheduler <c>ErrorOccurred</c>), as opposed to an unrelated message
@@ -53,6 +59,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public DbcSignalTreeViewModel DbcSignalTree { get; } = new();
     public MessageDbEditorViewModel MessageDbEditor { get; } = new();
     public TransmitPanelViewModel TransmitPanel { get; } = new();
+    public BusyOperationTracker Busy { get; } = new();
     [ObservableProperty] private string _status = "Disconnected";
     [ObservableProperty] private string _lastDeviceError = string.Empty;
     [ObservableProperty] private bool _isCapturing = true;
@@ -114,14 +121,26 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             TransmitPanel.AddJobFromMessage(message);
             SelectedCenterTabIndex = 2;
         };
+        DbcSignalTree.SendSelectedToTransmitRequested += messages =>
+        {
+            TransmitPanel.AddJobsFromMessages(messages);
+            SelectedCenterTabIndex = 2;
+        };
         TransmitPanel.SetNodeEmulationProviders(
             () => MessageDbEditor.Nodes.Select(node => node.Name).ToArray(),
             nodeName => MessageDbEditor.GetTransmitMessages(nodeName));
+        MessageDbEditor.AttachBusyTracker(Busy);
         MessageDbEditor.NodesChanged += (_, _) => TransmitPanel.RefreshEmulatedNodes();
         MessageDbEditor.DatabaseLoaded += database => Connection.ApplyBusConfiguration(database.BusConfiguration);
         _rateTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
         _rateTimer.Tick += (_, _) => UpdateRates();
         _rateTimer.Start();
+        // Drains queued RX/TX frames into Monitor/Trace/Plot at ~30 fps on Input priority (FIFO with
+        // mouse clicks and window-close messages) instead of posting unbounded per-frame Normal-priority
+        // BeginInvoke callbacks that starve input and freeze the UI under high bus load.
+        _uiFlushTimer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(33) };
+        _uiFlushTimer.Tick += (_, _) => FlushPendingFramesToUi();
+        _uiFlushTimer.Start();
     }
 
     public bool IsLightTheme => _themeService.CurrentTheme == AppTheme.Light;
@@ -166,27 +185,16 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             LastDeviceError = $"TX 0x{args.Frame.Id:X3}: {args.Exception.Message}";
             _busErrorActive = true;
         });
+        // Arm echo suppression BEFORE device.SendAsync executes so an immediate driver/loopback
+        // echo cannot beat FrameSent and leak into Monitor/Trace as a 0.2ms duplicate RX frame.
+        txScheduler.FrameSending += (_, frame) => RecordPendingEcho(frame);
         // One subscription covers every send path (single, cyclic, triggered) so cyclic TX frames
         // are no longer invisible to Trace/Monitor, and TX rate counting doesn't miss them either.
         txScheduler.FrameSent += (_, frame) =>
         {
-            _recentlyTransmitted[frame] = DateTime.UtcNow;
             Interlocked.Increment(ref _txFrameCount);
             Interlocked.Add(ref _busBitsAccumulated, EstimateFrameBits(frame));
-            DispatchToUi(() =>
-            {
-                TraceLog.ProcessTransmittedFrame(frame);
-                Monitor.ProcessTransmittedFrame(frame);
-                SignalMonitor.ProcessTransmittedFrame(frame);
-                SignalPlot.ProcessTransmittedFrame(frame);
-                // A successful send means the bus is transmitting normally again; drop a stale
-                // TX/RX error so it doesn't linger once whatever caused it has resolved.
-                if (_busErrorActive)
-                {
-                    LastDeviceError = string.Empty;
-                    _busErrorActive = false;
-                }
-            });
+            EnqueueUiTxFrame(frame);
         };
         TransmitPanel.SetScheduler(txScheduler, _connection.CurrentConfiguration?.IsCanFd == true);
         TransmitPanel.SetSendHandler(frame => txScheduler.SendOnceAsync(frame).AsTask());
@@ -241,18 +249,25 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
+        var filePath = dialog.FileName;
+        using var _ = Busy.Begin("Loading CAN Database...", Path.GetFileName(filePath));
         try
         {
-            await using var stream = File.OpenRead(dialog.FileName);
-            IMessageDatabaseParser parser = Path.GetExtension(dialog.FileName).ToLowerInvariant() switch
+            var (database, treeItems) = await Task.Run(async () =>
             {
-                ".xml" => new CandeskXmlParser(),
-                ".bevcan" => new BevCanParser(),
-                _ => new DbcParser()
-            };
-            var database = await parser.ParseAsync(stream);
+                await using var stream = File.OpenRead(filePath);
+                IMessageDatabaseParser parser = Path.GetExtension(filePath).ToLowerInvariant() switch
+                {
+                    ".xml" => new CandeskXmlParser(),
+                    ".bevcan" => new BevCanParser(),
+                    _ => new DbcParser()
+                };
+                var parsed = await parser.ParseAsync(stream).ConfigureAwait(false);
+                var items = DbcSignalTreeViewModel.BuildTreeItems(parsed);
+                return (parsed, items);
+            });
             Connection.ApplyBusConfiguration(database.BusConfiguration);
-            DbcSignalTree.Load(database);
+            DbcSignalTree.LoadPrebuilt(treeItems);
             TraceLog.SetDatabase(database);
             Monitor.SetDatabase(database);
             SignalMonitor.SetDatabase(database);
@@ -279,12 +294,19 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
+        var filePath = dialog.FileName;
+        using var _ = Busy.Begin("Importing Trace...", Path.GetFileName(filePath));
         try
         {
-            await using var stream = File.OpenRead(dialog.FileName);
-            var frames = await new AscTraceReader().ReadAsync(stream);
+            var (frames, rows, finalSequence) = await Task.Run(async () =>
+            {
+                await using var stream = File.OpenRead(filePath);
+                var parsed = await new AscTraceReader().ReadAsync(stream).ConfigureAwait(false);
+                var built = TraceLog.BuildTraceRows(parsed);
+                return (parsed, built.Rows, built.FinalSequence);
+            });
             _importedTraceFrames = frames;
-            TraceLog.LoadTraceFrames(frames);
+            TraceLog.LoadPrebuiltRows(rows, finalSequence);
             SelectedCenterTabIndex = 0;
             LastDeviceError = string.Empty;
         }
@@ -303,6 +325,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
+        using var _ = Busy.Begin("Starting Trace Replay...", $"{_importedTraceFrames.Count:N0} frames");
         if (_txScheduler is not null)
         {
             await _txScheduler.DisposeAsync();
@@ -312,8 +335,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         await _dispatcher.DisposeAsync();
         _dispatcher = CreateDispatcher();
 
-        var playbackFrames = MockTracePlayback.FromTimestampedFrames(
-            _importedTraceFrames.Select(frame => (frame.Frame, frame.Timestamp)));
+        var imported = _importedTraceFrames;
+        var playbackFrames = await Task.Run(() => MockTracePlayback.FromTimestampedFrames(
+            imported.Select(frame => (frame.Frame, frame.Timestamp))));
         var device = new MockCanDevice("Imported Trace Playback", MockCanMode.TracePlayback);
         device.SetTracePlayback(playbackFrames);
 
@@ -346,20 +370,36 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
-        await using var stream = File.Create(dialog.FileName);
-        if (dialog.FilterIndex == 1 || string.Equals(Path.GetExtension(dialog.FileName), ".asc", StringComparison.OrdinalIgnoreCase))
-        {
-            var frames = TraceLog.Frames.Select(frame => new CanTraceFrame(frame.Time, 1, frame.Direction, frame.Frame));
-            await new AscTraceWriter().WriteAsync(frames, stream);
-            return;
-        }
+        var filePath = dialog.FileName;
+        var exportAsAsc = dialog.FilterIndex == 1 || string.Equals(Path.GetExtension(filePath), ".asc", StringComparison.OrdinalIgnoreCase);
+        var snapshot = TraceLog.Frames.ToArray();
 
-        var lines = new List<string> { "Index,Timestamp,CanId,Direction,Dlc,Payload,DecodedSummary" };
-        lines.AddRange(TraceLog.Frames.Select(frame => string.Join(',', frame.Index, frame.Time.ToString("O"), frame.Id, frame.Direction, frame.Dlc, $"\"{frame.Data}\"", $"\"{frame.Summary.Replace("\"", "\"\"", StringComparison.Ordinal)}\"")));
-        await using var writer = new StreamWriter(stream);
-        foreach (var line in lines)
+        using var _ = Busy.Begin("Exporting Trace...", Path.GetFileName(filePath));
+        try
         {
-            await writer.WriteLineAsync(line);
+            await Task.Run(async () =>
+            {
+                await using var stream = File.Create(filePath);
+                if (exportAsAsc)
+                {
+                    var frames = snapshot.Select(frame => new CanTraceFrame(frame.Time, 1, frame.Direction, frame.Frame));
+                    await new AscTraceWriter().WriteAsync(frames, stream).ConfigureAwait(false);
+                    return;
+                }
+
+                await using var writer = new StreamWriter(stream);
+                await writer.WriteLineAsync("Index,Timestamp,CanId,Direction,Dlc,Payload,DecodedSummary").ConfigureAwait(false);
+                foreach (var frame in snapshot)
+                {
+                    var line = string.Join(',', frame.Index, frame.Time.ToString("O"), frame.Id, frame.Direction, frame.Dlc, $"\"{frame.Data}\"", $"\"{frame.Summary.Replace("\"", "\"\"", StringComparison.Ordinal)}\"");
+                    await writer.WriteLineAsync(line).ConfigureAwait(false);
+                }
+            });
+            LastDeviceError = string.Empty;
+        }
+        catch (Exception exception)
+        {
+            LastDeviceError = $"Trace export failed: {exception.Message}";
         }
     }
 
@@ -381,6 +421,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         await _dispatcher.DisposeAsync();
         _dispatcher = CreateDispatcher();
         await _connection.DisconnectAsync();
+        ClearPendingUiFrames();
         Status = CanDeviceStatus.Closed.ToString();
     }
 
@@ -405,13 +446,26 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     [RelayCommand(CanExecute = nameof(CanConnect))] private async Task Connect()
     {
         var configuration = Connection.BuildConfiguration();
+        var vendor = Connection.SelectedVendor;
+        var device = Connection.SelectedDevice;
+        var channel = Connection.SelectedChannel;
+        if (device is null)
+        {
+            LastDeviceError = "Connect failed: Select a CAN device first.";
+            return;
+        }
+        if (channel is null)
+        {
+            LastDeviceError = "Connect failed: Select a CAN channel first.";
+            return;
+        }
+
+        using var _ = Busy.Begin("Connecting CAN Device...", $"{vendor} — {channel}");
         await _dispatcher.DisposeAsync();
         _dispatcher = CreateDispatcher();
         try
         {
-            var device = Connection.SelectedDevice ?? throw new InvalidOperationException("Select a CAN device first.");
-            var channel = Connection.SelectedChannel ?? throw new InvalidOperationException("Select a CAN channel first.");
-            await _connection.ConnectByVendorAsync(Connection.SelectedVendor, device.DeviceId, channel, configuration);
+            await Task.Run(() => _connection.ConnectByVendorAsync(vendor, device.DeviceId, channel, configuration));
         }
         catch (Exception exception)
         {
@@ -438,11 +492,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         for (var i = 0; i < frames.Count; i++)
         {
             var frame = frames[i];
-            if (_recentlyTransmitted.TryGetValue(frame, out var sentAt) && DateTime.UtcNow - sentAt <= EchoSuppressionWindow)
+            if (TryConsumePendingEcho(frame))
             {
                 // Our own transmit, echoed back through the RX path — already accounted for via
                 // FrameSent above; skip it so it isn't double-counted or shown as an RX direction.
-                _recentlyTransmitted.TryRemove(frame, out _);
                 genuineRx ??= [.. frames.Take(i)];
                 continue;
             }
@@ -467,23 +520,112 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _txScheduler?.NotifyReceived(frame);
         }
 
-        DispatchToUi(() =>
+        EnqueueUiRxFrames(rxFrames);
+    }
+
+    private void EnqueueUiTxFrame(in CanFrame frame)
+    {
+        lock (_uiQueueGate)
         {
-            OnPropertyChanged(nameof(DroppedFrameCount));
-            OnPropertyChanged(nameof(DroppedFrameBrush));
-            // A genuine RX frame means the bus is receiving normally again; drop a stale TX/RX
-            // error so it doesn't linger once whatever caused it has resolved.
+            if (_pendingTxFrames.Count >= MaxPendingUiFrames)
+            {
+                _pendingTxFrames.Dequeue();
+            }
+
+            _pendingTxFrames.Enqueue(frame);
             if (_busErrorActive)
             {
-                LastDeviceError = string.Empty;
-                _busErrorActive = false;
+                _clearBusErrorPending = true;
             }
-            if (!IsCapturing) return;
-            Monitor.ProcessFrames(rxFrames);
-            TraceLog.ProcessFrames(rxFrames);
-            SignalMonitor.ProcessFrames(rxFrames);
-            SignalPlot.ProcessFrames(rxFrames);
-        });
+        }
+    }
+
+    private void EnqueueUiRxFrames(IReadOnlyList<CanFrame> frames)
+    {
+        lock (_uiQueueGate)
+        {
+            var overflow = _pendingRxFrames.Count + frames.Count - MaxPendingUiFrames;
+            while (overflow-- > 0 && _pendingRxFrames.Count > 0)
+            {
+                _pendingRxFrames.Dequeue();
+            }
+
+            var start = Math.Max(0, frames.Count - MaxPendingUiFrames);
+            for (var index = start; index < frames.Count; index++)
+            {
+                _pendingRxFrames.Enqueue(frames[index]);
+            }
+
+            if (_busErrorActive && frames.Any(frame => !frame.Flags.HasFlag(CanFrameFlags.ErrorFrame)))
+            {
+                _clearBusErrorPending = true;
+            }
+        }
+    }
+
+    private void ClearPendingUiFrames()
+    {
+        lock (_uiQueueGate)
+        {
+            _pendingRxFrames.Clear();
+            _pendingTxFrames.Clear();
+            _clearBusErrorPending = false;
+        }
+    }
+
+    private void FlushPendingFramesToUi()
+    {
+        CanFrame[]? txBatch = null;
+        CanFrame[]? rxBatch = null;
+        bool clearBusError;
+
+        lock (_uiQueueGate)
+        {
+            if (_pendingTxFrames.Count > 0)
+            {
+                txBatch = _pendingTxFrames.ToArray();
+                _pendingTxFrames.Clear();
+            }
+
+            if (_pendingRxFrames.Count > 0)
+            {
+                rxBatch = _pendingRxFrames.ToArray();
+                _pendingRxFrames.Clear();
+            }
+
+            clearBusError = _clearBusErrorPending;
+            _clearBusErrorPending = false;
+        }
+
+        if (txBatch is null && rxBatch is null)
+        {
+            return;
+        }
+
+        OnPropertyChanged(nameof(DroppedFrameCount));
+        OnPropertyChanged(nameof(DroppedFrameBrush));
+
+        if (clearBusError && _busErrorActive)
+        {
+            LastDeviceError = string.Empty;
+            _busErrorActive = false;
+        }
+
+        if (txBatch is not null)
+        {
+            TraceLog.ProcessTransmittedFrames(txBatch);
+            Monitor.ProcessTransmittedFrames(txBatch);
+            SignalMonitor.ProcessTransmittedFrames(txBatch);
+            SignalPlot.ProcessTransmittedFrames(txBatch);
+        }
+
+        if (rxBatch is not null && IsCapturing)
+        {
+            Monitor.ProcessFrames(rxBatch);
+            TraceLog.ProcessFrames(rxBatch);
+            SignalMonitor.ProcessFrames(rxBatch);
+            SignalPlot.ProcessFrames(rxBatch);
+        }
     }
 
     private void UpdateRates()
@@ -500,12 +642,80 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         // A cyclic TX job with an auto-incrementing counter/CRC byte produces a distinct CanFrame
         // value on every tick, so unmatched entries (no echo arrived, or the vendor doesn't echo at
         // all) would otherwise accumulate here forever over a long capture session.
-        var cutoff = DateTime.UtcNow - EchoSuppressionWindow;
-        foreach (var (frame, sentAt) in _recentlyTransmitted)
+        PurgeExpiredEchoes(DateTime.UtcNow - EchoSuppressionWindow);
+    }
+
+    private void RecordPendingEcho(in CanFrame frame)
+    {
+        var now = DateTime.UtcNow;
+        lock (_echoGate)
         {
-            if (sentAt < cutoff)
+            if (_recentlyTransmitted.TryGetValue(frame, out var existing) && now - existing.LastSentUtc <= EchoSuppressionWindow)
             {
-                _recentlyTransmitted.TryRemove(frame, out _);
+                _recentlyTransmitted[frame] = (existing.Count + 1, now);
+            }
+            else
+            {
+                _recentlyTransmitted[frame] = (1, now);
+            }
+        }
+    }
+
+    private bool TryConsumePendingEcho(in CanFrame frame)
+    {
+        var now = DateTime.UtcNow;
+        lock (_echoGate)
+        {
+            if (!_recentlyTransmitted.TryGetValue(frame, out var existing))
+            {
+                return false;
+            }
+
+            if (now - existing.LastSentUtc > EchoSuppressionWindow || existing.Count <= 0)
+            {
+                _recentlyTransmitted.Remove(frame);
+                return false;
+            }
+
+            if (existing.Count == 1)
+            {
+                _recentlyTransmitted.Remove(frame);
+            }
+            else
+            {
+                _recentlyTransmitted[frame] = (existing.Count - 1, existing.LastSentUtc);
+            }
+
+            return true;
+        }
+    }
+
+    private void PurgeExpiredEchoes(DateTime cutoff)
+    {
+        lock (_echoGate)
+        {
+            if (_recentlyTransmitted.Count == 0)
+            {
+                return;
+            }
+
+            List<CanFrame>? expired = null;
+            foreach (var (frame, entry) in _recentlyTransmitted)
+            {
+                if (entry.LastSentUtc < cutoff)
+                {
+                    (expired ??= []).Add(frame);
+                }
+            }
+
+            if (expired is null)
+            {
+                return;
+            }
+
+            foreach (var frame in expired)
+            {
+                _recentlyTransmitted.Remove(frame);
             }
         }
     }
@@ -522,6 +732,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _rateTimer.Stop();
+        _uiFlushTimer.Stop();
+        ClearPendingUiFrames();
         if (_txScheduler is not null)
         {
             await _txScheduler.DisposeAsync().ConfigureAwait(false);
@@ -568,182 +780,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     }
 }
 
-public sealed record MessageTreeItem(string Id, string Name, string Meta, IReadOnlyList<SignalTreeItem> Signals, DbcMessage? Source = null);
-public sealed record SignalTreeItem(string Name, string Value);
-public sealed partial class TxJobRow : ObservableObject
-{
-    public TxJobRow(string id, string name, string period, string dlc, string payload, bool isEnabled, bool autoCounter, bool e2eCrc, bool isExtended = false)
-    {
-        _id = id;
-        Name = name;
-        _period = period;
-        Dlc = dlc;
-        _payload = payload;
-        _isEnabled = isEnabled;
-        _autoCounter = autoCounter;
-        _e2eCrc = e2eCrc;
-        _isExtended = isExtended || IdImpliesExtended(id);
-    }
-
-    public string Name { get; }
-    public string Dlc { get; }
-
-    /// <summary>The DBC message this job was created from, if any. Null for freeform hex-only jobs.</summary>
-    public DbcMessage? Message { get; init; }
-
-    /// <summary>Editable per-signal values for <see cref="Message"/>; empty for freeform jobs.</summary>
-    public ObservableCollection<TxSignalEditRow> Signals { get; } = [];
-
-    /// <summary>Set while a <see cref="TxSignalEditRow"/> is re-encoding <see cref="Payload"/> from a
-    /// physical value change, so <see cref="OnPayloadChanged"/> does not redundantly decode it back.</summary>
-    internal bool IsSyncingFromSignalEdit { get; set; }
-
-    [ObservableProperty] private string _id;
-    [ObservableProperty] private string _payload;
-    [ObservableProperty] private string _period;
-    [ObservableProperty] private bool _isEnabled;
-    [ObservableProperty] private bool _isTriggered;
-
-    /// <summary>29-bit extended CAN ID vs. the default 11-bit standard ID. Must be set correctly for
-    /// <see cref="Id"/> to go out on the wire as intended — the HAL layer trusts this flag rather
-    /// than inferring frame type from the ID's numeric value. Auto-promoted to true whenever
-    /// <see cref="Id"/> is edited to a value above the 11-bit range (see <see cref="OnIdChanged"/>);
-    /// never auto-demoted back to false, since a small numeric id sent as extended is unusual but
-    /// legal, and could be a deliberate choice.</summary>
-    [ObservableProperty] private bool _isExtended;
-    [ObservableProperty] private bool _isFd = true;
-    [ObservableProperty] private bool _bitRateSwitch = true;
-
-    partial void OnIdChanged(string value)
-    {
-        if (IdImpliesExtended(value))
-        {
-            IsExtended = true;
-        }
-    }
-
-    private static bool IdImpliesExtended(string id)
-    {
-        var trimmed = id.Trim();
-        var hexText = trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? trimmed[2..] : trimmed;
-        return uint.TryParse(hexText, System.Globalization.NumberStyles.HexNumber, null, out var value) && value > 0x7FF;
-    }
-
-    /// <summary>Whether this job's per-signal value editor is expanded in the Transmit list.
-    /// Purely a view-state toggle; defaults to expanded so existing behavior is unchanged.</summary>
-    [ObservableProperty] private bool _isSignalsExpanded = true;
-    [ObservableProperty] private bool _autoCounter;
-    [ObservableProperty] private bool _e2eCrc;
-    [ObservableProperty] private string _triggerId = "0x7E0";
-    [ObservableProperty] private string _triggerMask = "0x7FF";
-    [ObservableProperty] private string _triggerPayloadPattern = "";
-    [ObservableProperty] private string _responseDelayMs = "10";
-    [ObservableProperty] private string _repeatCountText = "";
-
-    partial void OnPayloadChanged(string value)
-    {
-        if (IsSyncingFromSignalEdit || Message is null || Signals.Count == 0) return;
-
-        byte[] bytes;
-        try
-        {
-            bytes = Convert.FromHexString(value.Replace(" ", string.Empty, StringComparison.Ordinal));
-        }
-        catch (FormatException)
-        {
-            return;
-        }
-
-        foreach (var signal in Signals)
-        {
-            signal.RefreshFromPayload(bytes);
-        }
-    }
-}
-
-/// <summary>
-/// Edits one signal's physical value for a <see cref="TxJobRow"/>. Changing the value re-encodes
-/// just that signal's bits into the job's hex payload via <see cref="CANDesk.Core.Dispatch.SignalEncoder"/>,
-/// leaving every other byte untouched so multiple signals in the same message compose correctly.
-/// </summary>
-public sealed partial class TxSignalEditRow : ObservableObject
-{
-    private readonly TxJobRow _job;
-    private readonly DbcSignal _signal;
-
-    public TxSignalEditRow(TxJobRow job, DbcSignal signal, double initialValue)
-    {
-        _job = job;
-        _signal = signal;
-        _valueText = initialValue.ToString("0.###");
-    }
-
-    public string DisplayName => string.IsNullOrEmpty(_signal.Unit) ? _signal.Name : $"{_signal.Name} ({_signal.Unit})";
-    public string RangeText => $"Min: {_signal.Minimum?.ToString() ?? "—"}   Max: {_signal.Maximum?.ToString() ?? "—"}";
-
-    private bool _isSyncingFromPayload;
-
-    [ObservableProperty] private string _valueText;
-
-    /// <summary>Re-reads this signal's physical value from a freshly-edited raw payload, without
-    /// re-triggering the encode path back into <see cref="TxJobRow.Payload"/>.</summary>
-    internal void RefreshFromPayload(byte[] payload)
-    {
-        double physicalValue;
-        try
-        {
-            physicalValue = CANDesk.Core.Dispatch.SignalDecoder.DecodeValue(payload, _signal);
-        }
-        catch (InvalidOperationException)
-        {
-            return;
-        }
-
-        _isSyncingFromPayload = true;
-        try
-        {
-            ValueText = physicalValue.ToString("0.###");
-        }
-        finally
-        {
-            _isSyncingFromPayload = false;
-        }
-    }
-
-    partial void OnValueTextChanged(string value)
-    {
-        if (_isSyncingFromPayload || !double.TryParse(value, out var physicalValue)) return;
-
-        byte[] bytes;
-        try
-        {
-            bytes = Convert.FromHexString(_job.Payload.Replace(" ", string.Empty, StringComparison.Ordinal));
-        }
-        catch (FormatException)
-        {
-            return;
-        }
-
-        try
-        {
-            CANDesk.Core.Dispatch.SignalEncoder.Encode(bytes, _signal, physicalValue);
-        }
-        catch (InvalidOperationException)
-        {
-            return;
-        }
-
-        _job.IsSyncingFromSignalEdit = true;
-        try
-        {
-            _job.Payload = string.Join(' ', bytes.Select(b => b.ToString("X2")));
-        }
-        finally
-        {
-            _job.IsSyncingFromSignalEdit = false;
-        }
-    }
-}
 public sealed record TraceFrameRow(long Index, DateTime Time, string Id, string Direction, byte Dlc, string Data, string Summary, IReadOnlyList<string> Bytes, CanFrame Frame)
 {
     public static TraceFrameRow Empty { get; } = new(0, DateTime.MinValue, "—", "", 0, "", "Select a trace row to inspect its payload and decoded signals.", [], default);

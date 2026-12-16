@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace CANDesk.Hal;
@@ -25,15 +27,13 @@ public unsafe struct CanFrame : IEquatable<CanFrame>
     public ulong TimestampUs { get; init; }
     public DateTime SystemTime { get; init; }
 
-    public readonly ReadOnlySpan<byte> PayloadSpan
-    {
-        get { fixed (byte* data = _data) return new ReadOnlySpan<byte>(data, PayloadLength); }
-    }
+    [UnscopedRef]
+    public readonly ReadOnlySpan<byte> PayloadSpan =>
+        MemoryMarshal.CreateReadOnlySpan(ref Unsafe.AsRef(in _data[0]), PayloadLength);
 
-    public Span<byte> PayloadSpanWritable
-    {
-        get { fixed (byte* data = _data) return new Span<byte>(data, PayloadLength); }
-    }
+    [UnscopedRef]
+    public Span<byte> PayloadSpanWritable =>
+        MemoryMarshal.CreateSpan(ref _data[0], PayloadLength);
 
     public static CanFrame Create(uint id, ReadOnlySpan<byte> payload, CanFrameFlags flags = CanFrameFlags.None,
         ulong timestampUs = 0, DateTime? systemTime = null)
