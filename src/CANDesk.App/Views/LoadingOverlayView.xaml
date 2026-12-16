@@ -1,0 +1,56 @@
+<UserControl x:Class="CANDesk.App.Views.LoadingOverlayView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Panel.ZIndex="100"
+             IsHitTestVisible="{Binding IsBusy}">
+  <UserControl.Style>
+    <Style TargetType="UserControl">
+      <Setter Property="Visibility" Value="Collapsed" />
+      <Style.Triggers>
+        <DataTrigger Binding="{Binding IsBusy}" Value="True">
+          <Setter Property="Visibility" Value="Visible" />
+        </DataTrigger>
+      </Style.Triggers>
+    </Style>
+  </UserControl.Style>
+  <Grid Background="#8C000000">
+    <Border Style="{StaticResource PanelCardStyle}"
+            Width="340"
+            Padding="22,18"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Center">
+      <Border.Effect>
+        <DropShadowEffect BlurRadius="24" ShadowDepth="4" Opacity="0.45" Color="Black" />
+      </Border.Effect>
+      <StackPanel>
+        <TextBlock Text="{Binding Title}"
+                   FontSize="14"
+                   FontWeight="SemiBold"
+                   Foreground="{DynamicResource TextMainBrush}"
+                   TextTrimming="CharacterEllipsis" />
+        <TextBlock Text="{Binding Detail}"
+                   FontSize="11"
+                   Foreground="{DynamicResource TextSubBrush}"
+                   Margin="0,4,0,0"
+                   TextTrimming="CharacterEllipsis">
+          <TextBlock.Style>
+            <Style TargetType="TextBlock">
+              <Setter Property="Visibility" Value="Visible" />
+              <Style.Triggers>
+                <DataTrigger Binding="{Binding HasDetail}" Value="False">
+                  <Setter Property="Visibility" Value="Collapsed" />
+                </DataTrigger>
+              </Style.Triggers>
+            </Style>
+          </TextBlock.Style>
+        </TextBlock>
+        <ProgressBar IsIndeterminate="True"
+                     Height="6"
+                     Margin="0,14,0,0"
+                     Foreground="{DynamicResource AccentBrush}"
+                     Background="{DynamicResource PanelDarkerBrush}"
+                     BorderThickness="0" />
+      </StackPanel>
+    </Border>
+  </Grid>
+</UserControl>

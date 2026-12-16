@@ -12,13 +12,27 @@
         <Grid.RowDefinitions><RowDefinition Height="28" /><RowDefinition Height="28" /></Grid.RowDefinitions>
         <DockPanel>
           <TextBlock Text="Transmit Engine" FontWeight="SemiBold" VerticalAlignment="Center" />
-          <Button DockPanel.Dock="Right" Content="+ Add TX" Padding="5,2" Margin="1" Command="{Binding AddJobCommand}" />
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <Button Content="Start All Cyclic" Padding="8,2" Margin="2,1" Command="{Binding StartAllCyclicCommand}"
+                    ToolTip="Start cyclic transmission for all jobs with a positive cycle period (jobs with 0 or blank period are skipped)" />
+            <Button Content="Stop All Cyclic" Padding="8,2" Margin="2,1" Command="{Binding StopAllCyclicCommand}"
+                    ToolTip="Stop all currently running cyclic transmissions" />
+            <Button Content="+ Add TX" Padding="8,2" Margin="2,1" Command="{Binding AddJobCommand}" />
+          </StackPanel>
         </DockPanel>
-        <StackPanel Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Center">
-          <TextBlock Text="Emulate node" Style="{StaticResource CaptionTextStyle}" VerticalAlignment="Center" Margin="0,0,8,0" />
-          <ComboBox ItemsSource="{Binding EmulatedNodes}" SelectedItem="{Binding SelectedEmulatedNode}" Width="150" Height="25" />
-          <Button Content="Add node TX" Padding="8,3" Margin="7,0,0,0" Command="{Binding AddEmulatedNodeJobsCommand}" />
-        </StackPanel>
+        <DockPanel Grid.Row="1">
+          <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+            <TextBlock Text="Emulate node" Style="{StaticResource CaptionTextStyle}" VerticalAlignment="Center" Margin="0,0,8,0" />
+            <ComboBox ItemsSource="{Binding EmulatedNodes}" SelectedItem="{Binding SelectedEmulatedNode}" Width="150" Height="25" />
+            <Button Content="Add node TX" Padding="8,3" Margin="7,0,0,0" Command="{Binding AddEmulatedNodeJobsCommand}" />
+          </StackPanel>
+          <StackPanel DockPanel.Dock="Right" HorizontalAlignment="Right" Orientation="Horizontal" VerticalAlignment="Center">
+            <Button Content="Expand All" Padding="8,2" Margin="2,1" Command="{Binding ExpandAllSignalsCommand}"
+                    ToolTip="Expand signal value editors for all TX messages" />
+            <Button Content="Collapse All" Padding="8,2" Margin="2,1" Command="{Binding CollapseAllSignalsCommand}"
+                    ToolTip="Collapse signal value editors for all TX messages" />
+          </StackPanel>
+        </DockPanel>
       </Grid>
     </Border>
     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
@@ -141,6 +155,17 @@
         </ItemsControl.ItemTemplate>
       </ItemsControl>
     </ScrollViewer>
-    <TextBlock Grid.Row="2" Text="{Binding LastSendError}" Foreground="{DynamicResource FailBrush}" Margin="8,2" TextTrimming="CharacterEllipsis" />
+    <TextBlock Grid.Row="2" Text="{Binding DisplayStatusText}" Margin="8,2" TextTrimming="CharacterEllipsis">
+      <TextBlock.Style>
+        <Style TargetType="TextBlock">
+          <Setter Property="Foreground" Value="{DynamicResource MutedTextBrush}" />
+          <Style.Triggers>
+            <DataTrigger Binding="{Binding HasLastSendError}" Value="True">
+              <Setter Property="Foreground" Value="{DynamicResource FailBrush}" />
+            </DataTrigger>
+          </Style.Triggers>
+        </Style>
+      </TextBlock.Style>
+    </TextBlock>
   </Grid>
 </UserControl>

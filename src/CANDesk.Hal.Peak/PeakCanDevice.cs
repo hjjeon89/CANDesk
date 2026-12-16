@@ -158,6 +158,17 @@ internal sealed class PeakCanDevice : ICanDevice
         }
     }
 
+    public Task FlushTransmitQueueAsync(CancellationToken cancellationToken = default)
+    {
+        if (Status != CanDeviceStatus.Open)
+        {
+            return Task.CompletedTask;
+        }
+
+        PCanBasicNative.Reset(_channel);
+        return Task.CompletedTask;
+    }
+
     public Task ResetBusAsync(CancellationToken cancellationToken = default)
     {
         EnsureOpen();

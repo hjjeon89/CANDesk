@@ -1,14 +1,99 @@
 <UserControl x:Class="CANDesk.App.Views.DbcSignalTreeView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <UserControl.Resources>
+    <!-- Top-level message container style: binds highlight strictly to MessageTreeItem.IsMultiSelected
+         so WPF's single-selection TreeViewItem.IsSelected never conflicts with Ctrl/Shift multi-select. -->
+    <Style x:Key="DbcMessageTreeViewItemStyle" TargetType="TreeViewItem">
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextMainBrush}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TreeViewItem">
+            <StackPanel>
+              <Border x:Name="RowBorder" CornerRadius="4" Margin="0,1" Background="Transparent" BorderBrush="Transparent" BorderThickness="1">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="18"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <ToggleButton x:Name="Expander" Style="{StaticResource TreeExpanderToggleStyle}" IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}"/>
+                  <ContentPresenter x:Name="PART_Header" Grid.Column="1" ContentSource="Header" Margin="0,4" VerticalAlignment="Center"/>
+                </Grid>
+              </Border>
+              <Border x:Name="ItemsBorder" Margin="17,0,0,0" BorderBrush="{DynamicResource BorderSubBrush}" BorderThickness="1,0,0,0">
+                <ItemsPresenter x:Name="ItemsHost" Margin="10,0,0,0"/>
+              </Border>
+            </StackPanel>
+            <ControlTemplate.Triggers>
+              <Trigger Property="HasItems" Value="False">
+                <Setter TargetName="Expander" Property="Visibility" Value="Hidden"/>
+                <Setter TargetName="ItemsBorder" Property="Visibility" Value="Collapsed"/>
+              </Trigger>
+              <Trigger Property="IsExpanded" Value="False">
+                <Setter TargetName="ItemsHost" Property="Visibility" Value="Collapsed"/>
+              </Trigger>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="RowBorder" Property="Background" Value="{DynamicResource PanelBrush}"/>
+              </Trigger>
+              <DataTrigger Binding="{Binding IsMultiSelected}" Value="True">
+                <Setter TargetName="RowBorder" Property="Background" Value="{DynamicResource AccentSoftBrush}"/>
+                <Setter TargetName="RowBorder" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+              </DataTrigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </UserControl.Resources>
   <Grid Margin="8">
-    <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+    </Grid.RowDefinitions>
     <Border Style="{StaticResource SearchBoxContainerStyle}">
       <TextBox Style="{StaticResource SearchTextBoxStyle}" Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}" ToolTip="Search Message / Signal..." />
     </Border>
-    <TreeView Grid.Row="1" ItemsSource="{Binding MessagesView}" Margin="0,8,0,0">
+    <DockPanel Grid.Row="1" Margin="0,6,0,0">
+      <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+        <Button Content="All" Padding="7,2" Margin="0,0,4,0" FontSize="11"
+                Command="{Binding SelectAllVisibleCommand}"
+                ToolTip="Select all visible messages (Ctrl+A)" />
+        <Button Content="Clear" Padding="7,2" Margin="0" FontSize="11"
+                Command="{Binding ClearSelectionCommand}"
+                ToolTip="Clear selection (Esc)" />
+      </StackPanel>
+      <Button DockPanel.Dock="Right" HorizontalAlignment="Right"
+              Style="{StaticResource PrimaryButtonStyle}"
+              Content="{Binding SendSelectedButtonText}"
+              Padding="9,2" Margin="0" FontSize="11"
+              Command="{Binding SendSelectedToTransmitCommand}"
+              ToolTip="Register selected messages in Transmit tab (Ctrl+Click or Shift+Click to multi-select; existing CAN IDs are skipped)" />
+    </DockPanel>
+    <TreeView x:Name="MessageTree" Grid.Row="2" ItemsSource="{Binding MessagesView}" Margin="0,6,0,0"
+              Focusable="True"
+              VirtualizingPanel.IsVirtualizing="True"
+              VirtualizingPanel.VirtualizationMode="Recycling"
+              ScrollViewer.CanContentScroll="True"
+              ItemContainerStyle="{StaticResource DbcMessageTreeViewItemStyle}"
+              PreviewMouseLeftButtonDown="OnTreePreviewMouseLeftButtonDown"
+              PreviewMouseRightButtonDown="OnTreePreviewMouseRightButtonDown">
+      <TreeView.InputBindings>
+        <KeyBinding Key="A" Modifiers="Control" Command="{Binding SelectAllVisibleCommand}" />
+        <KeyBinding Key="Escape" Command="{Binding ClearSelectionCommand}" />
+      </TreeView.InputBindings>
+      <TreeView.ContextMenu>
+        <ContextMenu>
+          <MenuItem Header="{Binding SendSelectedMenuHeader}" Command="{Binding SendSelectedToTransmitCommand}" />
+          <Separator />
+          <MenuItem Header="Select All Visible (Ctrl+A)" Command="{Binding SelectAllVisibleCommand}" />
+          <MenuItem Header="Clear Selection (Esc)" Command="{Binding ClearSelectionCommand}" />
+        </ContextMenu>
+      </TreeView.ContextMenu>
       <TreeView.ItemTemplate>
-        <HierarchicalDataTemplate ItemsSource="{Binding Signals}">
+        <HierarchicalDataTemplate ItemsSource="{Binding Signals}"
+                                  ItemContainerStyle="{StaticResource {x:Type TreeViewItem}}">
           <StackPanel Orientation="Horizontal">
             <Border Style="{StaticResource IdBadgeStyle}" Margin="0,0,7,0">
               <TextBlock Style="{StaticResource IdBadgeTextStyle}" Text="{Binding Id}" />

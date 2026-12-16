@@ -110,6 +110,8 @@ public sealed partial class SignalPlotViewModel : ObservableObject
 
     public void ProcessTransmittedFrame(in CanFrame frame) => Apply(frame);
 
+    public void ProcessTransmittedFrames(IReadOnlyList<CanFrame> frames) => ProcessFrames(frames);
+
     private void Apply(in CanFrame frame)
     {
         if (!IsRunning || _seriesByKey.Count == 0 || _decoder is null || _database is null || !_database.TryGetMessage(frame.Id, out _))

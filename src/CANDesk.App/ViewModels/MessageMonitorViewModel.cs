@@ -53,7 +53,7 @@ public sealed partial class MessageMonitorViewModel : ObservableObject
                 row.BeginBatchUpdate();
             }
             var (messageName, summary) = Describe(frame);
-            row.Update(frame, "RX", messageName, summary);
+            row.Update(frame, frame.Flags.HasFlag(CanFrameFlags.ErrorFrame) ? "ERR" : "RX", messageName, summary);
         }
 
         foreach (var row in touchedRows)
@@ -66,6 +66,27 @@ public sealed partial class MessageMonitorViewModel : ObservableObject
     {
         var (messageName, summary) = Describe(frame);
         GetOrAddRow(frame.Id).Update(frame, "TX", messageName, summary);
+    }
+
+    public void ProcessTransmittedFrames(IReadOnlyList<CanFrame> frames)
+    {
+        var touchedRows = new HashSet<MessageMonitorRow>();
+        foreach (var frame in frames)
+        {
+            var row = GetOrAddRow(frame.Id);
+            if (touchedRows.Add(row))
+            {
+                row.BeginBatchUpdate();
+            }
+
+            var (messageName, summary) = Describe(frame);
+            row.Update(frame, "TX", messageName, summary);
+        }
+
+        foreach (var row in touchedRows)
+        {
+            row.EndBatchUpdate();
+        }
     }
 
     /// <summary>Decodes a frame's message name and "Signal=Value" summary the same way

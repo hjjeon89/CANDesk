@@ -17,6 +17,7 @@ internal sealed class WinUsbDevice : IDisposable
     private const uint OutTimeoutMilliseconds = 500;
     private readonly SafeFileHandle _fileHandle;
     private readonly SafeWinUsbHandle _winUsbHandle;
+    private readonly object _writeGate = new();
 
     private WinUsbDevice(SafeFileHandle fileHandle, SafeWinUsbHandle winUsbHandle, byte interfaceNumber, byte bulkInPipe, byte bulkOutPipe)
     {
@@ -197,10 +198,13 @@ internal sealed class WinUsbDevice : IDisposable
     public void WriteBulk(ReadOnlySpan<byte> buffer)
     {
         var array = buffer.ToArray();
-        if (!NativeMethods.WinUsbWritePipe(_winUsbHandle, BulkOutPipe, array, array.Length, out var transferred, IntPtr.Zero) ||
-            transferred != array.Length)
+        lock (_writeGate)
         {
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "WinUSB bulk write failed.");
+            if (!NativeMethods.WinUsbWritePipe(_winUsbHandle, BulkOutPipe, array, array.Length, out var transferred, IntPtr.Zero) ||
+                transferred != array.Length)
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "WinUSB bulk write failed.");
+            }
         }
     }
 

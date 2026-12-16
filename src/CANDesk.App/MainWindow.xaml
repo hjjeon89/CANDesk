@@ -119,5 +119,6 @@
         </StackPanel>
       </DockPanel>
     </Border>
+    <views:LoadingOverlayView Grid.RowSpan="4" DataContext="{Binding Busy}" />
   </Grid>
 </Window>

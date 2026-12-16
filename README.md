@@ -1,10 +1,17 @@
 # CANDesk
 
-현재 릴리스 버전: **1.1.0**. 빌드 버전은 `Directory.Build.props`의 `Version`에서 관리합니다.
+현재 릴리스 버전: **1.2.0**. 빌드 버전은 `Directory.Build.props`의 `Version`에서 관리합니다.
 
-**[CANDesk V1.1.0 다운로드 (Windows x64)](https://github.com/hjjeon89/CANDesk/releases/download/CANDeskV1.1.0/CANDesk-Setup-V1.1.0.exe)**
+**[CANDesk V1.2.0 다운로드 (Windows x64)](https://github.com/hjjeon89/CANDesk/releases/download/CANDeskV1.2.0/CANDesk-Setup-V1.2.0.exe)**
 
 ### 변경 이력 (Fixes & Changes)
+
+#### 1.2.0 (2026-12-16) — TX 일괄 제어, 로딩 오버레이 및 고부하 송수신 안정화
+
+- **DBC 시그널 트리 다중 선택 및 TX 일괄 등록:** 탐색기 방식의 `Ctrl`/`Shift` 다중 선택, **All / Clear** 버튼(`Ctrl+A` / `Esc`), 우클릭 컨텍스트 메뉴를 추가했습니다. 선택한 여러 메시지를 중복 CAN ID(Standard/Extended 구분)는 자동 건너뛰며 Transmit 패널에 한 번에 등록할 수 있습니다.
+- **Transmit 일괄 제어:** **Start All Cyclic**(유효한 주기가 설정된 작업만 위상을 분산해 동시 시작, 0/공백 주기는 자동 건너뜀), **Stop All Cyclic**(모든 주기 송신 중지 및 하드웨어 TX 큐 플러시), **Expand All / Collapse All**(시그널 편집기 일괄 펼치기·접기) 버튼을 추가했습니다.
+- **비동기 로딩 오버레이 및 UI 응답성 개선:** 대용량 DB 로드, Trace 불러오기/내보내기/재생, 장치 연결 작업을 백그라운드로 분리하고 진행 오버레이를 표시합니다. 고부하 RX/TX 트래픽을 유한 큐로 수집해 ~30fps 배치로 UI에 반영하며, 종료 시 드라이버 지연으로 프로세스가 멈추지 않도록 제한 시간 내 백그라운드 종료를 적용했습니다.
+- **TX 스케줄러 및 HAL 안정화:** 동시 송신 호출을 직렬화하고 송신 직전(`FrameSending`) 카운트 기반 에코 억제를 적용했습니다. 주기 송신 중지 시 Vector(`xlCanFlushTransmitQueue` + 채널 재활성화)와 PEAK(`CAN_Reset`) 하드웨어 TX 큐를 플러시하고, Vector TX 완료 에코 필터링, 버스 오류 레이트 리미팅, 진단 로그 및 WinUSB 쓰기 락을 추가했습니다.
 
 #### 2026-11-18 — Vector CAN FD 및 장치 자동 검색
 
