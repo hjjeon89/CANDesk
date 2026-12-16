@@ -131,7 +131,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             nodeName => MessageDbEditor.GetTransmitMessages(nodeName));
         MessageDbEditor.AttachBusyTracker(Busy);
         MessageDbEditor.NodesChanged += (_, _) => TransmitPanel.RefreshEmulatedNodes();
-        MessageDbEditor.DatabaseLoaded += database => Connection.ApplyBusConfiguration(database.BusConfiguration);
+        MessageDbEditor.DatabaseLoaded += database =>
+        {
+            Connection.ApplyBusConfiguration(database.BusConfiguration);
+            PromptClearTransmitListOnDatabaseLoad();
+        };
         _rateTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
         _rateTimer.Tick += (_, _) => UpdateRates();
         _rateTimer.Start();
@@ -162,11 +166,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var device = _connection.CurrentDevice ?? throw new InvalidOperationException("No CAN device is connected.");
         device.StatusChanged += (_, args) => DispatchToUi(() => Status = args.Status.ToString());
-        device.ErrorOccurred += (_, args) => DispatchToUi(() =>
-        {
-            LastDeviceError = $"{args.Kind}: {args.Message}";
-            _busErrorActive = true;
-        });
         if (_txScheduler is not null)
         {
             // No ConfigureAwait(false) here: this method later sets Status (line ~133), which must
@@ -180,6 +179,27 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
         var txScheduler = new TxScheduler(device);
         _txScheduler = txScheduler;
+        device.ErrorOccurred += (_, args) =>
+        {
+            if (args.RequiresTxAbort)
+            {
+                // Abort cyclic scheduling and flush hardware TX mailboxes immediately off the UI
+                // thread so an un-ACKed hardware retransmission storm stops without waiting for
+                // the dispatcher queue.
+                txScheduler.CancelAllCyclic();
+            }
+
+            DispatchToUi(() =>
+            {
+                if (args.RequiresTxAbort && ReferenceEquals(_txScheduler, txScheduler))
+                {
+                    TransmitPanel.HandleExternalCyclicAbort(args.Message);
+                }
+
+                LastDeviceError = $"{args.Kind}: {args.Message}";
+                _busErrorActive = true;
+            });
+        };
         txScheduler.ErrorOccurred += (_, args) => DispatchToUi(() =>
         {
             LastDeviceError = $"TX 0x{args.Frame.Id:X3}: {args.Exception.Message}";
@@ -250,34 +270,62 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
 
         var filePath = dialog.FileName;
-        using var _ = Busy.Begin("Loading CAN Database...", Path.GetFileName(filePath));
-        try
+        var loaded = false;
+        using (Busy.Begin("Loading CAN Database...", Path.GetFileName(filePath)))
         {
-            var (database, treeItems) = await Task.Run(async () =>
+            try
             {
-                await using var stream = File.OpenRead(filePath);
-                IMessageDatabaseParser parser = Path.GetExtension(filePath).ToLowerInvariant() switch
+                var (database, treeItems) = await Task.Run(async () =>
                 {
-                    ".xml" => new CandeskXmlParser(),
-                    ".bevcan" => new BevCanParser(),
-                    _ => new DbcParser()
-                };
-                var parsed = await parser.ParseAsync(stream).ConfigureAwait(false);
-                var items = DbcSignalTreeViewModel.BuildTreeItems(parsed);
-                return (parsed, items);
-            });
-            Connection.ApplyBusConfiguration(database.BusConfiguration);
-            DbcSignalTree.LoadPrebuilt(treeItems);
-            TraceLog.SetDatabase(database);
-            Monitor.SetDatabase(database);
-            SignalMonitor.SetDatabase(database);
-            SignalPlot.SetDatabase(database);
-            SelectedLeftTabIndex = 0;
-            LastDeviceError = string.Empty;
+                    await using var stream = File.OpenRead(filePath);
+                    IMessageDatabaseParser parser = Path.GetExtension(filePath).ToLowerInvariant() switch
+                    {
+                        ".xml" => new CandeskXmlParser(),
+                        ".bevcan" => new BevCanParser(),
+                        _ => new DbcParser()
+                    };
+                    var parsed = await parser.ParseAsync(stream).ConfigureAwait(false);
+                    var items = DbcSignalTreeViewModel.BuildTreeItems(parsed);
+                    return (parsed, items);
+                });
+                Connection.ApplyBusConfiguration(database.BusConfiguration);
+                DbcSignalTree.LoadPrebuilt(treeItems);
+                TraceLog.SetDatabase(database);
+                Monitor.SetDatabase(database);
+                SignalMonitor.SetDatabase(database);
+                SignalPlot.SetDatabase(database);
+                SelectedLeftTabIndex = 0;
+                LastDeviceError = string.Empty;
+                loaded = true;
+            }
+            catch (Exception exception)
+            {
+                LastDeviceError = $"Database load failed: {exception.Message}";
+            }
         }
-        catch (Exception exception)
+
+        if (loaded)
         {
-            LastDeviceError = $"Database load failed: {exception.Message}";
+            PromptClearTransmitListOnDatabaseLoad();
+        }
+    }
+
+    private void PromptClearTransmitListOnDatabaseLoad()
+    {
+        var count = TransmitPanel.Jobs.Count;
+        if (count == 0)
+        {
+            return;
+        }
+
+        var message = $"A new CAN database has been loaded.\n\nDo you want to clear the {count} existing {(count == 1 ? "message" : "messages")} in the Transmit list?";
+        var owner = Application.Current?.MainWindow;
+        var result = owner is not null
+            ? MessageBox.Show(owner, message, "Clear Transmit List", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.Yes)
+            : MessageBox.Show(message, "Clear Transmit List", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.Yes);
+        if (result == MessageBoxResult.Yes)
+        {
+            TransmitPanel.ClearJobs();
         }
     }
 
@@ -437,6 +485,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
         await device.ResetBusAsync();
         LastDeviceError = string.Empty;
+        _busErrorActive = false;
     }
     [RelayCommand] private void ClearTrace()
     {
@@ -474,6 +523,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
 
         LastDeviceError = string.Empty;
+        _busErrorActive = false;
         await AttachCurrentDeviceAsync();
     }
     partial void OnStatusChanged(string value)
@@ -511,13 +561,25 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
         // Counted here (off the UI thread, as frames actually arrive) rather than in IsCapturing-gated
         // UI processing below, so RxRate/BusLoad reflect real bus traffic even while capture is paused.
-        Interlocked.Add(ref _rxFrameCount, rxFrames.Count);
+        // Error frames are excluded from RX throughput, bus load, and triggered-TX matching.
+        long nonErrorCount = 0;
         long bits = 0;
-        foreach (var frame in rxFrames) bits += EstimateFrameBits(frame);
-        Interlocked.Add(ref _busBitsAccumulated, bits);
         foreach (var frame in rxFrames)
         {
+            if (frame.Flags.HasFlag(CanFrameFlags.ErrorFrame))
+            {
+                continue;
+            }
+
+            nonErrorCount++;
+            bits += EstimateFrameBits(frame);
             _txScheduler?.NotifyReceived(frame);
+        }
+
+        if (nonErrorCount > 0)
+        {
+            Interlocked.Add(ref _rxFrameCount, nonErrorCount);
+            Interlocked.Add(ref _busBitsAccumulated, bits);
         }
 
         EnqueueUiRxFrames(rxFrames);
@@ -533,10 +595,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             }
 
             _pendingTxFrames.Enqueue(frame);
-            if (_busErrorActive)
-            {
-                _clearBusErrorPending = true;
-            }
         }
     }
 
@@ -551,12 +609,23 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             }
 
             var start = Math.Max(0, frames.Count - MaxPendingUiFrames);
+            var sawHealthyFrame = false;
+            var sawErrorFrame = false;
             for (var index = start; index < frames.Count; index++)
             {
-                _pendingRxFrames.Enqueue(frames[index]);
+                var frame = frames[index];
+                _pendingRxFrames.Enqueue(frame);
+                if (frame.Flags.HasFlag(CanFrameFlags.ErrorFrame))
+                {
+                    sawErrorFrame = true;
+                }
+                else
+                {
+                    sawHealthyFrame = true;
+                }
             }
 
-            if (_busErrorActive && frames.Any(frame => !frame.Flags.HasFlag(CanFrameFlags.ErrorFrame)))
+            if (_busErrorActive && sawHealthyFrame && !sawErrorFrame)
             {
                 _clearBusErrorPending = true;
             }

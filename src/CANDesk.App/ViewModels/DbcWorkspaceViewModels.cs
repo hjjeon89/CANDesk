@@ -281,25 +281,33 @@ public sealed partial class MessageDbEditorViewModel : ObservableObject
         if (dialog.ShowDialog() != true) return;
 
         var filePath = dialog.FileName;
-        using var _ = Busy.Begin("Loading Message Database...", Path.GetFileName(filePath));
-        try
+        IMessageDatabase? loadedDatabase = null;
+        using (Busy.Begin("Loading Message Database...", Path.GetFileName(filePath)))
         {
-            var (document, editable) = await Task.Run(async () =>
+            try
             {
-                await using var stream = File.OpenRead(filePath);
-                var parsed = Path.GetExtension(filePath).Equals(".bevcan", StringComparison.OrdinalIgnoreCase)
-                    ? await new BevCanParser().ParseDocumentAsync(stream).ConfigureAwait(false)
-                    : await new CandeskXmlParser().ParseDocumentAsync(stream).ConfigureAwait(false);
-                return (parsed, new EditableMessageDatabase(parsed.Database, parsed.Nodes, parsed.Assignments));
-            });
-            _database = editable;
-            DatabaseLoaded?.Invoke(document.Database);
-            SyncFromDatabase();
-            SaveError = string.Empty;
+                var (document, editable) = await Task.Run(async () =>
+                {
+                    await using var stream = File.OpenRead(filePath);
+                    var parsed = Path.GetExtension(filePath).Equals(".bevcan", StringComparison.OrdinalIgnoreCase)
+                        ? await new BevCanParser().ParseDocumentAsync(stream).ConfigureAwait(false)
+                        : await new CandeskXmlParser().ParseDocumentAsync(stream).ConfigureAwait(false);
+                    return (parsed, new EditableMessageDatabase(parsed.Database, parsed.Nodes, parsed.Assignments));
+                });
+                _database = editable;
+                SyncFromDatabase();
+                SaveError = string.Empty;
+                loadedDatabase = document.Database;
+            }
+            catch (Exception exception)
+            {
+                SaveError = $"Open failed: {exception.Message}";
+            }
         }
-        catch (Exception exception)
+
+        if (loadedDatabase is not null)
         {
-            SaveError = $"Open failed: {exception.Message}";
+            DatabaseLoaded?.Invoke(loadedDatabase);
         }
     }
 

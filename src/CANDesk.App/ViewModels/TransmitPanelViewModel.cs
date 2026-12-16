@@ -112,6 +112,7 @@ public sealed partial class TransmitPanelViewModel : ObservableObject
 
         RefreshCyclicBatchCommandState();
         RefreshSignalExpandCommandState();
+        RefreshClearCommandState();
     }
 
     /// <summary>Pushes a Raw-Hex or signal-value edit into the running cyclic job so it actually
@@ -177,6 +178,48 @@ public sealed partial class TransmitPanelViewModel : ObservableObject
 
     [RelayCommand]
     private void AddJob() => Jobs.Add(new("0x000", "New TX Job", "0", "8", "00 00 00 00 00 00 00 00", false, false, false));
+
+    /// <summary>Stops every active cyclic and triggered job, flushes the hardware TX queue if
+    /// cyclic traffic was running, and removes all entries from <see cref="Jobs"/>.</summary>
+    [RelayCommand(CanExecute = nameof(CanClearJobs))]
+    public void ClearJobs()
+    {
+        if (Jobs.Count == 0)
+        {
+            return;
+        }
+
+        var clearedCount = Jobs.Count;
+        var hadActiveCyclic = _cyclicJobIds.Count > 0;
+        foreach (var (job, jobId) in _cyclicJobIds.ToArray())
+        {
+            _scheduler?.Cancel(jobId);
+            job.IsEnabled = false;
+        }
+
+        foreach (var (job, jobId) in _triggeredJobIds.ToArray())
+        {
+            _scheduler?.Cancel(jobId);
+            job.IsTriggered = false;
+        }
+
+        _cyclicJobIds.Clear();
+        _triggeredJobIds.Clear();
+        if (hadActiveCyclic)
+        {
+            _scheduler?.CancelAllCyclic();
+        }
+
+        Jobs.Clear();
+        LastSendError = string.Empty;
+        StatusMessage = $"Cleared {clearedCount} TX {(clearedCount == 1 ? "message" : "messages")}.";
+        BusDiagnosticsLog.Write("TxPanel", $"ClearJobs cleared={clearedCount} hadActiveCyclic={hadActiveCyclic}");
+        RefreshCyclicBatchCommandState();
+        RefreshSignalExpandCommandState();
+        RefreshClearCommandState();
+    }
+
+    private bool CanClearJobs() => Jobs.Count > 0;
 
     [RelayCommand]
     private void RemoveJob(TxJobRow? job)
@@ -319,6 +362,7 @@ public sealed partial class TransmitPanelViewModel : ObservableObject
         UseCanFd = useCanFd;
         RefreshCyclicBatchCommandState();
         RefreshSignalExpandCommandState();
+        RefreshClearCommandState();
     }
 
     [RelayCommand]
@@ -512,6 +556,24 @@ public sealed partial class TransmitPanelViewModel : ObservableObject
 
     private bool CanStopAllCyclic() => _cyclicJobIds.Count > 0;
 
+    /// <summary>Synchronizes UI state after cyclic TX was aborted externally (for example, when
+    /// the CAN device detected a sustained No-ACK / hardware retransmission error storm and
+    /// cancelled all cyclic jobs immediately on the background path).</summary>
+    public void HandleExternalCyclicAbort(string reason)
+    {
+        var stoppedCount = _cyclicJobIds.Count;
+        foreach (var job in _cyclicJobIds.Keys.ToArray())
+        {
+            job.IsEnabled = false;
+        }
+
+        _cyclicJobIds.Clear();
+        RefreshCyclicBatchCommandState();
+        StatusMessage = string.Empty;
+        LastSendError = reason;
+        BusDiagnosticsLog.Write("TxPanel", $"ExternalCyclicAbort stopped={stoppedCount} reason={reason}");
+    }
+
     [RelayCommand(CanExecute = nameof(CanExpandAllSignals))]
     private void ExpandAllSignals()
     {
@@ -553,6 +615,8 @@ public sealed partial class TransmitPanelViewModel : ObservableObject
         ExpandAllSignalsCommand.NotifyCanExecuteChanged();
         CollapseAllSignalsCommand.NotifyCanExecuteChanged();
     }
+
+    private void RefreshClearCommandState() => ClearJobsCommand.NotifyCanExecuteChanged();
 
     [RelayCommand]
     private void ToggleTriggered(TxJobRow? job)

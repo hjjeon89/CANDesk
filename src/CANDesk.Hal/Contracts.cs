@@ -182,11 +182,15 @@ public sealed class BitrateTableProvider : IBitrateTableProvider
         if (!_custom.Contains(setting)) _custom.Add(setting with { IsCustom = true });
     }
 }
-public sealed class CanErrorEventArgs(CanErrorKind kind, string message, Exception? exception = null) : EventArgs
+public sealed class CanErrorEventArgs(CanErrorKind kind, string message, Exception? exception = null, bool requiresTxAbort = false) : EventArgs
 {
     public CanErrorKind Kind { get; } = kind;
     public string Message { get; } = message;
     public Exception? Exception { get; } = exception;
+    /// <summary>True when the driver detected a sustained bus error / hardware retransmission storm
+    /// (e.g., an un-ACKed CAN frame retrying every ~0.28ms) and callers should immediately stop active
+    /// cyclic TX and flush hardware TX mailboxes.</summary>
+    public bool RequiresTxAbort { get; } = requiresTxAbort;
 }
 public sealed class CanDeviceStatusChangedEventArgs(CanDeviceStatus status, string? message = null) : EventArgs
 {

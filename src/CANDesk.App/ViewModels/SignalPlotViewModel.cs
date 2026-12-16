@@ -114,7 +114,7 @@ public sealed partial class SignalPlotViewModel : ObservableObject
 
     private void Apply(in CanFrame frame)
     {
-        if (!IsRunning || _seriesByKey.Count == 0 || _decoder is null || _database is null || !_database.TryGetMessage(frame.Id, out _))
+        if (!IsRunning || frame.Flags.HasFlag(CanFrameFlags.ErrorFrame) || _seriesByKey.Count == 0 || _decoder is null || _database is null || !_database.TryGetMessage(frame.Id, out _))
         {
             return;
         }

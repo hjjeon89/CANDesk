@@ -26,6 +26,7 @@ internal static partial class VectorXlNative
     public const ushort CanFdEventTagReceiveOk = 0x0400;
     public const ushort CanFdEventTagReceiveError = 0x0401;
     public const ushort CanFdEventTagTransmitError = 0x0402;
+    public const ushort CanFdEventTagTransmitOk = 0x0404;
     public const ushort CanFdEventTagTransmitMsg = 0x0440;
     public const uint CanFdMsgFlagEdl = 0x0001;
     public const uint CanFdMsgFlagBrs = 0x0002;

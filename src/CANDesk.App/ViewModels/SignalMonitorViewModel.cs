@@ -73,7 +73,7 @@ public sealed partial class SignalMonitorViewModel : ObservableObject
 
     private void Apply(in CanFrame frame, HashSet<SignalMonitorRow> touchedRows)
     {
-        if (_decoder is null || _database is null || !_database.TryGetMessage(frame.Id, out var message))
+        if (frame.Flags.HasFlag(CanFrameFlags.ErrorFrame) || _decoder is null || _database is null || !_database.TryGetMessage(frame.Id, out var message))
         {
             return;
         }

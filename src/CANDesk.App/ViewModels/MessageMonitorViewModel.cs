@@ -12,7 +12,10 @@ namespace CANDesk.App.ViewModels;
 /// <summary>Maintains the latest frame per CAN ID; unlike Trace this never appends duplicate IDs.</summary>
 public sealed partial class MessageMonitorViewModel : ObservableObject
 {
-    private readonly Dictionary<uint, MessageMonitorRow> _rowsById = [];
+    // Keyed by (CanId, IsError) so hardware bus error frames carrying a failed TX CAN ID (e.g.
+    // Vector Classic CAN XL_CAN_MSG_FLAG_ERROR_FRAME) never overwrite a healthy TX/RX row's
+    // Direction, CycleTimeMs, Payload, or Count.
+    private readonly Dictionary<(uint CanId, bool IsError), MessageMonitorRow> _rowsByKey = [];
     private IMessageDatabase? _database;
     private SignalDecoder? _decoder;
     public ObservableCollection<MessageMonitorRow> Rows { get; } = [];
@@ -47,13 +50,14 @@ public sealed partial class MessageMonitorViewModel : ObservableObject
         var touchedRows = new HashSet<MessageMonitorRow>();
         foreach (var frame in frames)
         {
-            var row = GetOrAddRow(frame.Id);
+            var isError = frame.Flags.HasFlag(CanFrameFlags.ErrorFrame);
+            var row = GetOrAddRow(frame.Id, isError);
             if (touchedRows.Add(row))
             {
                 row.BeginBatchUpdate();
             }
             var (messageName, summary) = Describe(frame);
-            row.Update(frame, frame.Flags.HasFlag(CanFrameFlags.ErrorFrame) ? "ERR" : "RX", messageName, summary);
+            row.Update(frame, isError ? "ERR" : "RX", messageName, summary);
         }
 
         foreach (var row in touchedRows)
@@ -65,7 +69,7 @@ public sealed partial class MessageMonitorViewModel : ObservableObject
     public void ProcessTransmittedFrame(in CanFrame frame)
     {
         var (messageName, summary) = Describe(frame);
-        GetOrAddRow(frame.Id).Update(frame, "TX", messageName, summary);
+        GetOrAddRow(frame.Id, isError: false).Update(frame, "TX", messageName, summary);
     }
 
     public void ProcessTransmittedFrames(IReadOnlyList<CanFrame> frames)
@@ -73,7 +77,7 @@ public sealed partial class MessageMonitorViewModel : ObservableObject
         var touchedRows = new HashSet<MessageMonitorRow>();
         foreach (var frame in frames)
         {
-            var row = GetOrAddRow(frame.Id);
+            var row = GetOrAddRow(frame.Id, isError: false);
             if (touchedRows.Add(row))
             {
                 row.BeginBatchUpdate();
@@ -94,9 +98,15 @@ public sealed partial class MessageMonitorViewModel : ObservableObject
     /// ID isn't in it, leaving the row's existing "Unmapped" name untouched.</summary>
     private (string? MessageName, string Summary) Describe(in CanFrame frame)
     {
+        var isError = frame.Flags.HasFlag(CanFrameFlags.ErrorFrame);
         if (_decoder is null || _database is null || !_database.TryGetMessage(frame.Id, out var message))
         {
-            return (null, string.Empty);
+            return isError ? ("Bus Error", "CAN bus error frame") : (null, string.Empty);
+        }
+
+        if (isError)
+        {
+            return (message.Name, "CAN bus error frame");
         }
 
         var decoded = _decoder.Decode(frame);
@@ -109,16 +119,17 @@ public sealed partial class MessageMonitorViewModel : ObservableObject
     [RelayCommand]
     public void Clear()
     {
-        _rowsById.Clear();
+        _rowsByKey.Clear();
         Rows.Clear();
     }
 
-    private MessageMonitorRow GetOrAddRow(uint canId)
+    private MessageMonitorRow GetOrAddRow(uint canId, bool isError)
     {
-        if (!_rowsById.TryGetValue(canId, out var row))
+        var key = (canId, isError);
+        if (!_rowsByKey.TryGetValue(key, out var row))
         {
             row = new MessageMonitorRow(canId);
-            _rowsById.Add(canId, row);
+            _rowsByKey.Add(key, row);
             Rows.Add(row);
         }
 

@@ -264,6 +264,66 @@ public sealed class TransmitPanelViewModelTests
         Assert.True(scheduler.ScheduledCyclic[2].InitialDelay > scheduler.ScheduledCyclic[1].InitialDelay);
     }
 
+    [Fact]
+    public void HandleExternalCyclicAbort_ClearsRunningJobsUpdatesCommandsAndSurfacesReason()
+    {
+        var scheduler = new RecordingTxScheduler();
+        var vm = new TransmitPanelViewModel();
+        vm.SetScheduler(scheduler);
+
+        var job1 = vm.AddJobFromMessage(CreateMessage(0x532, "BMS_532", periodMs: 120));
+        var job2 = vm.AddJobFromMessage(CreateMessage(0x533, "BMS_533", periodMs: 120));
+        vm.StartAllCyclicCommand.Execute(null);
+        Assert.True(job1.IsEnabled);
+        Assert.True(job2.IsEnabled);
+        Assert.True(vm.StopAllCyclicCommand.CanExecute(null));
+
+        const string reason = "CAN bus error storm on 0x532 (no ACK).";
+        vm.HandleExternalCyclicAbort(reason);
+
+        Assert.False(job1.IsEnabled);
+        Assert.False(job2.IsEnabled);
+        Assert.False(vm.StopAllCyclicCommand.CanExecute(null));
+        Assert.True(vm.StartAllCyclicCommand.CanExecute(null));
+        Assert.Equal(reason, vm.LastSendError);
+        Assert.Empty(vm.StatusMessage);
+        Assert.True(vm.HasLastSendError);
+    }
+
+    [Fact]
+    public void ClearJobs_StopsActiveCyclicAndTriggeredJobsAndEmptiesList()
+    {
+        var scheduler = new RecordingTxScheduler();
+        var vm = new TransmitPanelViewModel();
+        vm.SetScheduler(scheduler);
+
+        Assert.False(vm.ClearJobsCommand.CanExecute(null));
+
+        var job1 = vm.AddJobFromMessage(CreateMessage(0x532, "BMS_532", periodMs: 120));
+        var job2 = vm.AddJobFromMessage(CreateMessage(0x533, "BMS_533", periodMs: 120));
+        Assert.True(vm.ClearJobsCommand.CanExecute(null));
+
+        vm.StartAllCyclicCommand.Execute(null);
+        vm.ToggleTriggeredCommand.Execute(job2);
+        Assert.True(job1.IsEnabled);
+        Assert.True(job2.IsEnabled);
+        Assert.True(job2.IsTriggered);
+
+        vm.ClearJobsCommand.Execute(null);
+
+        Assert.Empty(vm.Jobs);
+        Assert.False(job1.IsEnabled);
+        Assert.False(job2.IsEnabled);
+        Assert.False(job2.IsTriggered);
+        Assert.Equal(3, scheduler.CancelledJobIds.Count); // 2 cyclic + 1 triggered
+        Assert.Equal(1, scheduler.CancelAllCyclicCallCount);
+        Assert.False(vm.ClearJobsCommand.CanExecute(null));
+        Assert.False(vm.StartAllCyclicCommand.CanExecute(null));
+        Assert.False(vm.StopAllCyclicCommand.CanExecute(null));
+        Assert.Contains("Cleared 2 TX messages", vm.StatusMessage);
+        Assert.Empty(vm.LastSendError);
+    }
+
     private sealed class RecordingTxScheduler : ITxScheduler
     {
         public List<(Guid JobId, CanFrame Frame, TimeSpan Period, TimeSpan InitialDelay)> ScheduledCyclic { get; } = [];

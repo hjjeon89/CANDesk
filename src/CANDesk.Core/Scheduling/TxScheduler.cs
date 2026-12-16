@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using CANDesk.Hal;
 
 namespace CANDesk.Core.Scheduling;
@@ -52,21 +53,26 @@ public sealed class TxSchedulerErrorEventArgs(Guid jobId, CanFrame frame, Except
 public sealed class TxScheduler(ICanDevice device) : ITxScheduler
 {
     private sealed class Job(
+        Guid id,
         CanFrame frame,
         PreSendModifier? modifier,
         TimeSpan? period = null,
-        TimeSpan initialDelay = default,
+        long periodTicks = 0,
+        long nextDueTicks = 0,
         ITriggerCondition? trigger = null,
         TimeSpan? responseDelay = null,
         int? repeatLimit = null)
     {
+        public readonly Guid Id = id;
         public readonly object Gate = new();
         public CanFrame Frame = frame;
         public ulong SendCount;
         public int TriggerCount;
         public readonly PreSendModifier? Modifier = modifier;
         public readonly TimeSpan? Period = period;
-        public readonly TimeSpan InitialDelay = initialDelay;
+        public readonly long PeriodTicks = periodTicks;
+        public long NextDueTicks = nextDueTicks;
+        public volatile bool IsCancelled;
         public readonly ITriggerCondition? Trigger = trigger;
         public readonly TimeSpan ResponseDelay = responseDelay ?? TimeSpan.Zero;
         public readonly int? RepeatLimit = repeatLimit;
@@ -95,6 +101,7 @@ public sealed class TxScheduler(ICanDevice device) : ITxScheduler
 
         public void Cancel()
         {
+            IsCancelled = true;
             lock (Gate)
             {
                 if (!_cancellationDisposed)
@@ -117,10 +124,16 @@ public sealed class TxScheduler(ICanDevice device) : ITxScheduler
     }
 
     private readonly ConcurrentDictionary<Guid, Job> _jobs = new();
+    private readonly object _cyclicGate = new();
+    private readonly List<Job> _cyclicJobs = [];
+    private readonly HighResolutionWaitTimer _waitTimer = new();
     private readonly CancellationTokenSource _shutdown = new();
     // Serializes all calls into device.SendAsync so concurrent cyclic/triggered/one-shot tasks never
     // race on non-thread-safe vendor drivers (CANlib, WinUSB overlapped bulk pipe, TX FIFO queues).
     private readonly SemaphoreSlim _sendGate = new(1, 1);
+    private readonly DateTime _wallClockAnchorUtc = DateTime.UtcNow;
+    private readonly long _stopwatchAnchor = Stopwatch.GetTimestamp();
+    private TaskCompletionSource? _cyclicWorkerFinished;
     private int _disposeState;
     private DateTime _txDiagWindowStartUtc;
     private int _txDiagCountInWindow;
@@ -146,10 +159,26 @@ public sealed class TxScheduler(ICanDevice device) : ITxScheduler
         }
 
         var id = Guid.NewGuid();
-        var job = new Job(templateFrame, preSendModifier, period, initialDelay);
-        var token = job.AttachCancellation(_shutdown.Token);
-        _jobs[id] = job;
-        _ = RunCyclicAsync(id, job, token);
+        var periodTicks = ToStopwatchTicks(period);
+        var delayTicks = initialDelay > TimeSpan.Zero ? ToStopwatchTicks(initialDelay) : 0L;
+        var firstDueTicks = Stopwatch.GetTimestamp() + delayTicks + periodTicks;
+        var job = new Job(id, templateFrame, preSendModifier, period, periodTicks, firstDueTicks);
+        job.AttachCancellation(_shutdown.Token);
+
+        lock (_cyclicGate)
+        {
+            if (Volatile.Read(ref _disposeState) != 0)
+            {
+                job.DisposeCancellation();
+                return id;
+            }
+
+            _jobs[id] = job;
+            _cyclicJobs.Add(job);
+            EnsureCyclicWorkerStartedLocked();
+        }
+
+        _waitTimer.Wake();
         return id;
     }
 
@@ -170,7 +199,7 @@ public sealed class TxScheduler(ICanDevice device) : ITxScheduler
         }
 
         var id = Guid.NewGuid();
-        var job = new Job(templateFrame, preSendModifier, trigger: trigger, responseDelay: responseDelay, repeatLimit: repeatCount);
+        var job = new Job(id, templateFrame, preSendModifier, trigger: trigger, responseDelay: responseDelay, repeatLimit: repeatCount);
         job.AttachCancellation(_shutdown.Token);
         _jobs[id] = job;
         return id;
@@ -216,6 +245,15 @@ public sealed class TxScheduler(ICanDevice device) : ITxScheduler
         if (_jobs.TryRemove(jobId, out var job))
         {
             job.Cancel();
+            if (job.Period is not null)
+            {
+                lock (_cyclicGate)
+                {
+                    _cyclicJobs.Remove(job);
+                }
+                _waitTimer.Wake();
+                job.DisposeCancellation();
+            }
         }
     }
 
@@ -223,12 +261,26 @@ public sealed class TxScheduler(ICanDevice device) : ITxScheduler
     /// and flushes the hardware TX queue so no un-ACKed frame remains stuck retransmitting.</summary>
     public void CancelAllCyclic()
     {
-        foreach (var pair in _jobs)
+        List<Job>? removed = null;
+        lock (_cyclicGate)
         {
-            if (pair.Value.Period is not null && _jobs.TryRemove(pair.Key, out var job))
+            if (_cyclicJobs.Count > 0)
             {
-                job.Cancel();
+                removed = [.. _cyclicJobs];
+                _cyclicJobs.Clear();
             }
+        }
+
+        if (removed is not null)
+        {
+            foreach (var job in removed)
+            {
+                _jobs.TryRemove(job.Id, out _);
+                job.Cancel();
+                job.DisposeCancellation();
+            }
+
+            _waitTimer.Wake();
         }
 
         FlushHardwareTxQueue();
@@ -272,29 +324,146 @@ public sealed class TxScheduler(ICanDevice device) : ITxScheduler
         }
     }
 
-    private async Task RunCyclicAsync(Guid id, Job job, CancellationToken ct)
+    private void EnsureCyclicWorkerStartedLocked()
     {
-        using var highResolutionScope = HighResolutionTimerScope.Acquire();
+        if (_cyclicWorkerFinished is not null)
+        {
+            return;
+        }
+
+        _cyclicWorkerFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var worker = new Thread(RunCyclicWorkerLoop)
+        {
+            IsBackground = true,
+            Priority = ThreadPriority.AboveNormal,
+            Name = "CANDesk.TxScheduler"
+        };
+        worker.Start();
+    }
+
+    /// <summary>Single dedicated cyclic scheduler loop driven by monotonic <see cref="Stopwatch"/>
+    /// deadlines and <see cref="HighResolutionWaitTimer"/>, eliminating per-job <see cref="PeriodicTimer"/>
+    /// ThreadPool scheduling jitter and multi-job <c>_sendGate</c> contention.</summary>
+    private void RunCyclicWorkerLoop()
+    {
+        IDisposable? highResolutionScope = null;
+        var shutdownToken = _shutdown.Token;
         try
         {
-            if (job.InitialDelay > TimeSpan.Zero)
+            while (!shutdownToken.IsCancellationRequested)
             {
-                await Task.Delay(job.InitialDelay, ct).ConfigureAwait(false);
-            }
+                Job? dueJob = null;
+                long earliestDueTicks = long.MaxValue;
+                bool hasJobs;
 
-            using var timer = new PeriodicTimer(job.Period!.Value);
-            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
-            {
-                await SendJobSafelyAsync(id, job, ct).ConfigureAwait(false);
+                lock (_cyclicGate)
+                {
+                    for (var i = _cyclicJobs.Count - 1; i >= 0; i--)
+                    {
+                        if (_cyclicJobs[i].IsCancelled)
+                        {
+                            _cyclicJobs.RemoveAt(i);
+                        }
+                    }
+
+                    hasJobs = _cyclicJobs.Count > 0;
+                    if (hasJobs)
+                    {
+                        var nowTicks = Stopwatch.GetTimestamp();
+                        for (var i = 0; i < _cyclicJobs.Count; i++)
+                        {
+                            var candidate = _cyclicJobs[i];
+                            if (candidate.NextDueTicks < earliestDueTicks)
+                            {
+                                earliestDueTicks = candidate.NextDueTicks;
+                                dueJob = candidate;
+                            }
+                        }
+
+                        if (dueJob is not null && dueJob.NextDueTicks <= nowTicks)
+                        {
+                            // Advance from the previous scheduled deadline to stay drift-free; if we
+                            // fell a full period or more behind (e.g. OS sleep/debugger pause),
+                            // resync to now + period instead of firing a catch-up burst.
+                            var nextDue = dueJob.NextDueTicks + dueJob.PeriodTicks;
+                            if (nextDue <= nowTicks)
+                            {
+                                nextDue = nowTicks + dueJob.PeriodTicks;
+                            }
+
+                            dueJob.NextDueTicks = nextDue;
+                        }
+                        else
+                        {
+                            dueJob = null;
+                        }
+                    }
+                }
+
+                if (!hasJobs)
+                {
+                    highResolutionScope?.Dispose();
+                    highResolutionScope = null;
+                    _waitTimer.WaitForWake();
+                    continue;
+                }
+
+                highResolutionScope ??= HighResolutionTimerScope.Acquire();
+
+                if (dueJob is not null)
+                {
+                    SendCyclicJobSafely(dueJob, shutdownToken);
+                }
+                else
+                {
+                    _waitTimer.WaitUntilOrWake(earliestDueTicks);
+                }
             }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
         }
         finally
         {
-            _jobs.TryRemove(id, out _);
-            job.DisposeCancellation();
+            highResolutionScope?.Dispose();
+            _cyclicWorkerFinished?.TrySetResult();
+        }
+    }
+
+    private void SendCyclicJobSafely(Job job, CancellationToken shutdownToken)
+    {
+        if (job.IsCancelled || shutdownToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        try
+        {
+            CanFrame frame;
+            ulong count;
+            lock (job.Gate)
+            {
+                if (job.IsCancelled)
+                {
+                    return;
+                }
+
+                frame = job.Frame;
+                count = job.SendCount++;
+                job.Modifier?.Invoke(frame.PayloadSpanWritable, count);
+            }
+
+            var sendTask = SendSerializedAsync(frame, shutdownToken);
+            var stamped = sendTask.IsCompletedSuccessfully
+                ? sendTask.Result
+                : sendTask.AsTask().GetAwaiter().GetResult();
+            FrameSent?.Invoke(this, stamped);
+        }
+        catch (OperationCanceledException) when (job.IsCancelled || shutdownToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            CanFrame frame;
+            lock (job.Gate) frame = job.Frame;
+            ErrorOccurred?.Invoke(this, new(job.Id, frame, exception));
         }
     }
 
@@ -318,10 +487,10 @@ public sealed class TxScheduler(ICanDevice device) : ITxScheduler
         await _sendGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            // Stamp right before handing to the device (after acquiring _sendGate) so Monitor's
-            // CycleTimeMs reflects actual transmit timing rather than pre-queue wait time, and
-            // arm FrameSending listeners before SendAsync so driver TX echoes cannot beat registration.
-            var stamped = frame.WithSystemTime(DateTime.UtcNow);
+            // Stamp right before handing to the device (after acquiring _sendGate) using a
+            // monotonic Stopwatch-anchored clock so Monitor's CycleTimeMs reflects true transmit
+            // intervals without OS wall-clock quantization or pre-queue wait jitter.
+            var stamped = frame.WithSystemTime(GetMonotonicUtcNow());
             FrameSending?.Invoke(this, stamped);
             await device.SendAsync(stamped, ct).ConfigureAwait(false);
             RecordTxDiag(stamped);
@@ -332,6 +501,16 @@ public sealed class TxScheduler(ICanDevice device) : ITxScheduler
             _sendGate.Release();
         }
     }
+
+    private DateTime GetMonotonicUtcNow()
+    {
+        var elapsedStopwatchTicks = Stopwatch.GetTimestamp() - _stopwatchAnchor;
+        var elapsedDateTimeTicks = (long)(elapsedStopwatchTicks * ((double)TimeSpan.TicksPerSecond / Stopwatch.Frequency));
+        return _wallClockAnchorUtc.AddTicks(elapsedDateTimeTicks);
+    }
+
+    private static long ToStopwatchTicks(TimeSpan duration) =>
+        Math.Max(1L, (long)Math.Round(duration.TotalSeconds * Stopwatch.Frequency));
 
     private void RecordTxDiag(in CanFrame frame)
     {
@@ -354,18 +533,6 @@ public sealed class TxScheduler(ICanDevice device) : ITxScheduler
 
             _txDiagWindowStartUtc = now;
             _txDiagCountInWindow = 0;
-        }
-    }
-
-    private async Task SendJobSafelyAsync(Guid jobId, Job job, CancellationToken ct)
-    {
-        try { await SendJobAsync(job, ct).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (Exception exception)
-        {
-            CanFrame frame;
-            lock (job.Gate) frame = job.Frame;
-            ErrorOccurred?.Invoke(this, new(jobId, frame, exception));
         }
     }
 
@@ -393,21 +560,46 @@ public sealed class TxScheduler(ICanDevice device) : ITxScheduler
         }
     }
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposeState, 1) != 0)
         {
-            return ValueTask.CompletedTask;
+            return;
         }
 
         _shutdown.Cancel();
+
+        Task? workerFinished;
+        lock (_cyclicGate)
+        {
+            foreach (var job in _cyclicJobs)
+            {
+                job.Cancel();
+            }
+
+            _cyclicJobs.Clear();
+            workerFinished = _cyclicWorkerFinished?.Task;
+        }
+
         foreach (var id in _jobs.Keys)
         {
             Cancel(id);
         }
 
-        _shutdown.Dispose();
+        _waitTimer.Wake();
 
-        return ValueTask.CompletedTask;
+        if (workerFinished is not null)
+        {
+            try
+            {
+                await workerFinished.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
+
+        _waitTimer.Dispose();
+        _shutdown.Dispose();
     }
 }

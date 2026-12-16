@@ -216,6 +216,13 @@ public sealed partial class TraceLogViewModel : ObservableObject
 
     private static string Summarize(in CanFrame frame, IMessageDatabase? database, SignalDecoder? decoder)
     {
+        if (frame.Flags.HasFlag(CanFrameFlags.ErrorFrame))
+        {
+            return database is not null && database.TryGetMessage(frame.Id, out var errorMessage)
+                ? $"{errorMessage.Name}: CAN bus error frame"
+                : "CAN bus error frame";
+        }
+
         if (decoder is null || database is null || !database.TryGetMessage(frame.Id, out var message))
         {
             return "Raw frame";

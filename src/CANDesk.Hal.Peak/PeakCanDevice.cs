@@ -20,6 +20,7 @@ internal sealed class PeakCanDevice : ICanDevice
     private readonly ushort _channel;
     private readonly Channel<CanFrame> _frames;
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly BusErrorStormTracker _errorStormTracker = new();
     private CancellationTokenSource? _sessionCancellation;
     private Task? _readLoop;
     private Task? _statusLoop;
@@ -77,6 +78,7 @@ internal sealed class PeakCanDevice : ICanDevice
             ? ReadFdTimingDescription(_channel, fdBitrate!)
             : $"Classic timing: BTR0BTR1=0x{btr0Btr1:X4}";
         _timeBaseUtc = DateTime.UtcNow;
+        _errorStormTracker.Reset();
         var sessionCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
         _sessionCancellation = sessionCancellation;
         SetStatus(CanDeviceStatus.Open);
@@ -166,6 +168,7 @@ internal sealed class PeakCanDevice : ICanDevice
         }
 
         PCanBasicNative.Reset(_channel);
+        _errorStormTracker.Reset();
         return Task.CompletedTask;
     }
 
@@ -178,6 +181,7 @@ internal sealed class PeakCanDevice : ICanDevice
             throw new InvalidOperationException($"CAN_Reset failed for channel 0x{_channel:X}: PCAN status 0x{result:X}.");
         }
 
+        _errorStormTracker.Reset();
         SetStatus(CanDeviceStatus.Open);
         return Task.CompletedTask;
     }
@@ -221,9 +225,28 @@ internal sealed class PeakCanDevice : ICanDevice
                     ErrorOccurred?.Invoke(this, new(CanErrorKind.Driver, $"CAN_ReadFD returned an invalid DLC: {fdMessage.Dlc}."));
                     continue;
                 }
-                _frames.Writer.TryWrite(_isCanFd
+                var frame = _isCanFd
                     ? ToCanFrame(fdMessage, _timeBaseUtc, timestampUs)
-                    : ToCanFrame(message, _timeBaseUtc, timestamp));
+                    : ToCanFrame(message, _timeBaseUtc, timestamp);
+                if (frame.Flags.HasFlag(CanFrameFlags.ErrorFrame))
+                {
+                    var storm = _errorStormTracker.RecordError(DateTime.UtcNow);
+                    if (storm.ShouldEmitErrorFrame)
+                    {
+                        _frames.Writer.TryWrite(frame);
+                    }
+
+                    if (storm.ShouldAbortTx)
+                    {
+                        var abortMessage = $"PEAK CAN bus error storm on 0x{frame.Id:X3} ({storm.ConsecutiveErrorCount:N0} consecutive error frames, no ACK). Cyclic TX stopped; check peer node, bitrate, or termination.";
+                        ErrorOccurred?.Invoke(this, new(CanErrorKind.TransmitFailure, abortMessage, requiresTxAbort: true));
+                    }
+
+                    continue;
+                }
+
+                _errorStormTracker.RecordHealthyTraffic();
+                _frames.Writer.TryWrite(frame);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)

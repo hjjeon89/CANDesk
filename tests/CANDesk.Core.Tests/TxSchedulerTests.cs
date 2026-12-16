@@ -303,6 +303,60 @@ public sealed class TxSchedulerTests
         Assert.True(Volatile.Read(ref triggeredCount) >= 1);
     }
 
+    [Fact]
+    public async Task ScheduleCyclic_18StaggeredJobsAt120ms_MaintainsTightCycleTiming()
+    {
+        var device = new RecordingCanDevice();
+        await using var scheduler = new TxScheduler(device);
+        var timestampsById = new Dictionary<uint, List<DateTime>>();
+        scheduler.FrameSent += (_, frame) =>
+        {
+            lock (timestampsById)
+            {
+                if (!timestampsById.TryGetValue(frame.Id, out var list))
+                {
+                    list = [];
+                    timestampsById[frame.Id] = list;
+                }
+
+                list.Add(frame.SystemTime);
+            }
+        };
+
+        const int jobCount = 18;
+        for (var i = 0; i < jobCount; i++)
+        {
+            scheduler.ScheduleCyclic(
+                CanFrame.Create((uint)(0x532 + i), [0, 0, 0, 0, 0, 0, 0, 0]),
+                period: TimeSpan.FromMilliseconds(120),
+                initialDelay: TimeSpan.FromMilliseconds(i * 5));
+        }
+
+        // Allow ~4 full 120ms cycles across all 18 staggered jobs.
+        await Task.Delay(620);
+        scheduler.CancelAllCyclic();
+
+        var deltasMs = new List<double>();
+        lock (timestampsById)
+        {
+            Assert.Equal(jobCount, timestampsById.Count);
+            foreach (var (_, times) in timestampsById)
+            {
+                Assert.True(times.Count >= 3, $"Expected at least 3 sends per job, got {times.Count}.");
+                for (var i = 1; i < times.Count; i++)
+                {
+                    deltasMs.Add((times[i] - times[i - 1]).TotalMilliseconds);
+                }
+            }
+        }
+
+        var meanMs = deltasMs.Average();
+        var maxDeviationMs = deltasMs.Max(delta => Math.Abs(delta - 120.0));
+        Assert.InRange(meanMs, 118.0, 122.0);
+        Assert.True(maxDeviationMs < 8.0,
+            $"Expected low jitter across 18 concurrent 120ms jobs, but observed max deviation {maxDeviationMs:F2}ms (mean {meanMs:F2}ms).");
+    }
+
     private sealed class FlushTrackingCanDevice(Action onFlush) : ICanDevice
     {
         public string ChannelName => "FlushTest";

@@ -18,6 +18,8 @@ internal sealed class VectorCanDevice : ICanDevice
     private readonly ulong _channelMask;
     private readonly Channel<CanFrame> _frames;
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly object _controlGate = new();
+    private readonly BusErrorStormTracker _errorStormTracker = new();
     private CancellationTokenSource? _sessionCancellation;
     private IDisposable? _driverScope;
     private AutoResetEvent? _notification;
@@ -134,6 +136,9 @@ internal sealed class VectorCanDevice : ICanDevice
 
             _driverScope = driverScope;
             _isCanFd = config.IsCanFd;
+            _errorStormTracker.Reset();
+            _lastBusErrorReportedUtc = default;
+            _suppressedBusErrors = 0;
         }
         catch
         {
@@ -175,12 +180,15 @@ internal sealed class VectorCanDevice : ICanDevice
         _sessionCancellation?.Dispose();
         _sessionCancellation = null;
 
-        if (_portHandle != -1)
+        lock (_controlGate)
         {
-            VectorXlNative.CanFlushTransmitQueue(_portHandle, _channelMask);
-            VectorXlNative.DeactivateChannel(_portHandle, _channelMask);
-            VectorXlNative.ClosePort(_portHandle);
-            _portHandle = -1;
+            if (_portHandle != -1)
+            {
+                VectorXlNative.CanFlushTransmitQueue(_portHandle, _channelMask);
+                VectorXlNative.DeactivateChannel(_portHandle, _channelMask);
+                VectorXlNative.ClosePort(_portHandle);
+                _portHandle = -1;
+            }
         }
         _isCanFd = false;
         _notification?.Dispose();
@@ -191,25 +199,29 @@ internal sealed class VectorCanDevice : ICanDevice
 
     public ValueTask SendAsync(CanFrame frame, CancellationToken cancellationToken = default)
     {
-        EnsureOpen();
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (_isCanFd)
+        lock (_controlGate)
         {
-            var message = ToFdMessage(frame);
-            var fdStatus = VectorXlNative.CanTransmitEx(_portHandle, _channelMask, 1, out var sentCount, message);
-            if (fdStatus != 0 || sentCount != 1)
-                throw new InvalidOperationException($"xlCanTransmitEx failed for channel mask 0x{_channelMask:X}: XL status {fdStatus}, sent {sentCount}/1.");
-            return ValueTask.CompletedTask;
-        }
+            EnsureOpen();
 
-        var xlEvent = ToClassicMessage(frame);
+            if (_isCanFd)
+            {
+                var message = ToFdMessage(frame);
+                var fdStatus = VectorXlNative.CanTransmitEx(_portHandle, _channelMask, 1, out var sentCount, message);
+                if (fdStatus != 0 || sentCount != 1)
+                    throw new InvalidOperationException($"xlCanTransmitEx failed for channel mask 0x{_channelMask:X}: XL status {fdStatus}, sent {sentCount}/1.");
+                return ValueTask.CompletedTask;
+            }
 
-        var messageCount = 1u;
-        var status = VectorXlNative.CanTransmit(_portHandle, _channelMask, ref messageCount, ref xlEvent);
-        if (status != 0 || messageCount != 1)
-        {
-            throw new InvalidOperationException($"xlCanTransmit failed for channel mask 0x{_channelMask:X}: XL status {status}.");
+            var xlEvent = ToClassicMessage(frame);
+
+            var messageCount = 1u;
+            var status = VectorXlNative.CanTransmit(_portHandle, _channelMask, ref messageCount, ref xlEvent);
+            if (status != 0 || messageCount != 1)
+            {
+                throw new InvalidOperationException($"xlCanTransmit failed for channel mask 0x{_channelMask:X}: XL status {status}.");
+            }
         }
 
         return ValueTask.CompletedTask;
@@ -229,14 +241,22 @@ internal sealed class VectorCanDevice : ICanDevice
     /// un-ACKed bus) is aborted immediately when cyclic transmission stops.</summary>
     public Task FlushTransmitQueueAsync(CancellationToken cancellationToken = default)
     {
-        if (Status != CanDeviceStatus.Open || _portHandle == -1)
+        short flushStatus;
+        short deactStatus;
+        short actStatus;
+        lock (_controlGate)
         {
-            return Task.CompletedTask;
+            if (Status != CanDeviceStatus.Open || _portHandle == -1)
+            {
+                return Task.CompletedTask;
+            }
+
+            flushStatus = VectorXlNative.CanFlushTransmitQueue(_portHandle, _channelMask);
+            deactStatus = VectorXlNative.DeactivateChannel(_portHandle, _channelMask);
+            actStatus = VectorXlNative.ActivateChannel(_portHandle, _channelMask, VectorXlNative.BusTypeCan, 0);
+            _errorStormTracker.Reset();
         }
 
-        var flushStatus = VectorXlNative.CanFlushTransmitQueue(_portHandle, _channelMask);
-        var deactStatus = VectorXlNative.DeactivateChannel(_portHandle, _channelMask);
-        var actStatus = VectorXlNative.ActivateChannel(_portHandle, _channelMask, VectorXlNative.BusTypeCan, 0);
         BusDiagnosticsLog.Write("Vector", $"FlushTransmitQueue mask=0x{_channelMask:X} flush={flushStatus} deact={deactStatus} act={actStatus}");
         return Task.CompletedTask;
     }
@@ -246,13 +266,18 @@ internal sealed class VectorCanDevice : ICanDevice
     /// equivalent (clears stuck TX mailboxes and controller error state).</summary>
     public Task ResetBusAsync(CancellationToken cancellationToken = default)
     {
-        EnsureOpen();
-        VectorXlNative.CanFlushTransmitQueue(_portHandle, _channelMask);
-        VectorXlNative.DeactivateChannel(_portHandle, _channelMask);
-        var status = VectorXlNative.ActivateChannel(_portHandle, _channelMask, VectorXlNative.BusTypeCan, 0);
-        if (status != 0)
+        lock (_controlGate)
         {
-            throw new InvalidOperationException($"xlActivateChannel (reset) failed for channel mask 0x{_channelMask:X}: XL status {status}.");
+            EnsureOpen();
+            VectorXlNative.CanFlushTransmitQueue(_portHandle, _channelMask);
+            VectorXlNative.DeactivateChannel(_portHandle, _channelMask);
+            var status = VectorXlNative.ActivateChannel(_portHandle, _channelMask, VectorXlNative.BusTypeCan, 0);
+            if (status != 0)
+            {
+                throw new InvalidOperationException($"xlActivateChannel (reset) failed for channel mask 0x{_channelMask:X}: XL status {status}.");
+            }
+
+            _errorStormTracker.Reset();
         }
 
         SetStatus(CanDeviceStatus.Open);
@@ -305,20 +330,54 @@ internal sealed class VectorCanDevice : ICanDevice
 
             if (xlEvent.Tag is VectorXlNative.CanFdEventTagTransmitError or VectorXlNative.CanFdEventTagReceiveError)
             {
-                ReportRateLimitedBusError(xlEvent.Tag == VectorXlNative.CanFdEventTagTransmitError
-                    ? "Vector CAN FD TX error (check bus ACK, bitrate, or termination)"
-                    : "Vector CAN FD RX error (check bus bitrate or termination)");
+                var storm = _errorStormTracker.RecordError(DateTime.UtcNow);
+                if (storm.ShouldAbortTx)
+                {
+                    var canId = xlEvent.CanId & ~VectorXlNative.ExtendedMessageIdFlag;
+                    var abortMessage = $"CAN FD bus error storm on 0x{canId:X3} ({storm.ConsecutiveErrorCount:N0} consecutive errors, no ACK). Cyclic TX stopped; check peer node, bitrate, or termination.";
+                    BusDiagnosticsLog.Write("Vector", $"FdErrorStormAbort id=0x{canId:X3} count={storm.ConsecutiveErrorCount} tag=0x{xlEvent.Tag:X4}");
+                    ReportBusErrorImmediate(CanErrorKind.TransmitFailure, abortMessage, requiresTxAbort: true);
+                }
+                else
+                {
+                    ReportRateLimitedBusError(xlEvent.Tag == VectorXlNative.CanFdEventTagTransmitError
+                        ? "Vector CAN FD TX error (check bus ACK, bitrate, or termination)"
+                        : "Vector CAN FD RX error (check bus bitrate or termination)");
+                }
                 continue;
             }
 
-            // TX_OK/TX_REQUEST are echoes; TxScheduler.FrameSent already reports transmission.
+            if (xlEvent.Tag == VectorXlNative.CanFdEventTagTransmitOk)
+            {
+                _errorStormTracker.RecordHealthyTraffic();
+                continue;
+            }
+
+            // TX_REQUEST is an echo; TxScheduler.FrameSent already reports transmission.
             if (xlEvent.Tag != VectorXlNative.CanFdEventTagReceiveOk) continue;
             if (xlEvent.Dlc > 15)
             {
                 ErrorOccurred?.Invoke(this, new(CanErrorKind.Driver, $"xlCanReceive returned invalid DLC {xlEvent.Dlc}."));
                 continue;
             }
-            _frames.Writer.TryWrite(ToCanFrame(xlEvent, _timeBaseUtc));
+            var fdFrame = ToCanFrame(xlEvent, _timeBaseUtc);
+            if (fdFrame.Flags.HasFlag(CanFrameFlags.ErrorFrame))
+            {
+                var storm = _errorStormTracker.RecordError(DateTime.UtcNow);
+                if (storm.ShouldEmitErrorFrame)
+                {
+                    _frames.Writer.TryWrite(fdFrame);
+                }
+                if (storm.ShouldAbortTx)
+                {
+                    var abortMessage = $"CAN FD bus error storm on 0x{fdFrame.Id:X3} ({storm.ConsecutiveErrorCount:N0} consecutive error frames, no ACK). Cyclic TX stopped; check peer node, bitrate, or termination.";
+                    BusDiagnosticsLog.Write("Vector", $"FdRxErrorStormAbort id=0x{fdFrame.Id:X3} count={storm.ConsecutiveErrorCount}");
+                    ReportBusErrorImmediate(CanErrorKind.TransmitFailure, abortMessage, requiresTxAbort: true);
+                }
+                continue;
+            }
+            _errorStormTracker.RecordHealthyTraffic();
+            _frames.Writer.TryWrite(fdFrame);
         }
     }
 
@@ -395,24 +454,53 @@ internal sealed class VectorCanDevice : ICanDevice
             }
 
             var (id, flags, dlc, data) = VectorXlNative.ReadCanMsg(xlEvent);
-            if ((flags & (VectorXlNative.CanMsgFlagTxRequest | VectorXlNative.CanMsgFlagTxCompleted)) != 0)
+            if ((flags & VectorXlNative.CanMsgFlagTxCompleted) != 0)
             {
-                // Echo of our own transmit; TxScheduler.FrameSent already covers TX observability.
+                // Our frame was ACKed on the wire; echo is suppressed because TxScheduler.FrameSent covers TX.
+                _errorStormTracker.RecordHealthyTraffic();
+                continue;
+            }
+
+            if ((flags & VectorXlNative.CanMsgFlagTxRequest) != 0)
+            {
+                // Echo of our own transmit request; TxScheduler.FrameSent already covers TX observability.
                 continue;
             }
 
             var canFlags = CanFrameFlags.None;
             if ((id & VectorXlNative.ExtendedMessageIdFlag) != 0) canFlags |= CanFrameFlags.Extended;
             if ((flags & VectorXlNative.CanMsgFlagRemoteFrame) != 0) canFlags |= CanFrameFlags.RemoteTransmissionRequest;
+
+            var cleanId = id & ~VectorXlNative.ExtendedMessageIdFlag;
+            var length = Math.Min(dlc, (ushort)8);
+            var systemTime = _timeBaseUtc.AddTicks((long)(xlEvent.TimeStamp / 100UL)); // 100 ns per tick
+
             if ((flags & VectorXlNative.CanMsgFlagErrorFrame) != 0)
             {
                 canFlags |= CanFrameFlags.ErrorFrame;
-                ReportRateLimitedBusError("Vector CAN bus error frame (check bus ACK, bitrate, or termination)");
+                RecordClassicRxDiag(xlEvent.Tag, id, flags, dlc, xlEvent.TimeStamp);
+                var storm = _errorStormTracker.RecordError(DateTime.UtcNow);
+                if (storm.ShouldEmitErrorFrame)
+                {
+                    var errFrame = CanFrame.Create(cleanId, data.AsSpan(0, length), canFlags, systemTime: systemTime);
+                    _frames.Writer.TryWrite(errFrame);
+                }
+
+                if (storm.ShouldAbortTx)
+                {
+                    var abortMessage = $"CAN bus error storm on 0x{cleanId:X3} ({storm.ConsecutiveErrorCount:N0} consecutive error frames, no ACK). Cyclic TX stopped; check peer node, bitrate, or termination.";
+                    BusDiagnosticsLog.Write("Vector", $"ClassicErrorStormAbort rawId=0x{id:X8} rawFlags=0x{flags:X4} count={storm.ConsecutiveErrorCount}");
+                    ReportBusErrorImmediate(CanErrorKind.TransmitFailure, abortMessage, requiresTxAbort: true);
+                }
+                else
+                {
+                    ReportRateLimitedBusError("Vector CAN bus error frame (check bus ACK, bitrate, or termination)");
+                }
+                continue;
             }
 
-            var length = Math.Min(dlc, (ushort)8);
-            var systemTime = _timeBaseUtc.AddTicks((long)(xlEvent.TimeStamp / 100UL)); // 100 ns per tick
-            var frame = CanFrame.Create(id & ~VectorXlNative.ExtendedMessageIdFlag, data.AsSpan(0, length), canFlags, systemTime: systemTime);
+            _errorStormTracker.RecordHealthyTraffic();
+            var frame = CanFrame.Create(cleanId, data.AsSpan(0, length), canFlags, systemTime: systemTime);
             RecordClassicRxDiag(xlEvent.Tag, id, flags, dlc, xlEvent.TimeStamp);
             _frames.Writer.TryWrite(frame);
         }
@@ -443,6 +531,13 @@ internal sealed class VectorCanDevice : ICanDevice
             _rxDiagWindowStartUtc = now;
             _rxDiagCountInWindow = 0;
         }
+    }
+
+    private void ReportBusErrorImmediate(CanErrorKind kind, string message, bool requiresTxAbort)
+    {
+        _lastBusErrorReportedUtc = DateTime.UtcNow;
+        _suppressedBusErrors = 0;
+        ErrorOccurred?.Invoke(this, new(kind, message, requiresTxAbort: requiresTxAbort));
     }
 
     private void ReportRateLimitedBusError(string message)
